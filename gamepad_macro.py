@@ -10,7 +10,6 @@
 import atexit
 import ctypes
 from ctypes import wintypes
-import gc
 import json
 import os
 import queue
@@ -76,6 +75,7 @@ def load_xinput():
 
 
 XINPUT_DLL = load_xinput()
+_INPUT_API_LOCK = threading.Lock()
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -105,7 +105,8 @@ def set_xinput_vibration(controller_index, left_speed=0, right_speed=0):
         return False
     vib = XINPUT_VIBRATION(int(left_speed), int(right_speed))
     try:
-        return XINPUT_DLL.XInputSetState(controller_index, ctypes.byref(vib)) == 0
+        with _INPUT_API_LOCK:
+            return XINPUT_DLL.XInputSetState(controller_index, ctypes.byref(vib)) == 0
     except Exception:
         return False
 
@@ -260,14 +261,19 @@ def set_dark_titlebar(window, dark):
     """Windows 10/11 のウィンドウタイトルバーをダーク/ライトに切り替える（非対応環境では無視）。"""
     try:
         window.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        get_parent = ctypes.windll.user32.GetParent
+        get_parent.argtypes = [wintypes.HWND]
+        get_parent.restype = wintypes.HWND
+        dwm_set_attr = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        dwm_set_attr.argtypes = [wintypes.HWND, wintypes.DWORD, wintypes.LPCVOID, wintypes.DWORD]
+        dwm_set_attr.restype = ctypes.c_long
+
+        hwnd = get_parent(window.winfo_id())
         if not hwnd:
             hwnd = window.winfo_id()
         val = ctypes.c_int(1 if dark else 0)
         for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 1903+)
-            res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
-            )
+            res = dwm_set_attr(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
             if res == 0:
                 break
     except Exception:
@@ -322,7 +328,8 @@ def get_xinput_state_full(controller_index=0):
     if XINPUT_DLL is None:
         return None
     state = XINPUT_STATE()
-    res = XINPUT_DLL.XInputGetState(controller_index, ctypes.byref(state))
+    with _INPUT_API_LOCK:
+        res = XINPUT_DLL.XInputGetState(controller_index, ctypes.byref(state))
     if res != 0:  # 0 = ERROR_SUCCESS
         return None
     gp = state.Gamepad
@@ -352,7 +359,8 @@ def get_directinput_state_full(joy_index=0):
     info = JOYINFOEX()
     info.dwSize = ctypes.sizeof(JOYINFOEX)
     info.dwFlags = 0xFF  # JOY_RETURNALL
-    res = WINMM_DLL.joyGetPosEx(joy_index, ctypes.byref(info))
+    with _INPUT_API_LOCK:
+        res = WINMM_DLL.joyGetPosEx(joy_index, ctypes.byref(info))
     if res != 0:
         return None
 
@@ -657,15 +665,22 @@ class GamepadMacroApp:
         self.lang = "ja"
         self.dark_mode_var = tk.BooleanVar(value=False)
 
-        self.root.geometry("760x690")
-        self.root.minsize(680, 580)
+        self.root.geometry("760x710")
+        self.root.minsize(680, 600)
 
         self.is_recording = False
         self.is_playing = False
+        self.is_paused = False
+        self._is_restoring = False
         self.stop_event = threading.Event()
+        self.pause_event = threading.Event()
         self._closing_event = threading.Event()
+        self._device_swap_event = threading.Event()
+        self._play_progress = None
+        self._highlight_lock = threading.Lock()
+        self._pending_highlight = None
         self.current_file = os.path.join(os.getcwd(), "macro_record.txt")
-        self._last_normal_geometry = "760x690"
+        self._last_normal_geometry = "760x710"
         self._saved_content = MACRO_HEADER + "\n"
 
         self.gamepad_out = None
@@ -682,6 +697,7 @@ class GamepadMacroApp:
         self._hk_enabled = True
         self._hk_play_vk = HOTKEY_VKS["F9"]
         self._hk_rec_vk = HOTKEY_VKS["F10"]
+        self._hk_pause_vk = HOTKEY_VKS["F11"]
 
         self.style = ttk.Style(self.root)
         try:
@@ -836,6 +852,7 @@ class GamepadMacroApp:
         self.btn_record.config(text=self._t("btn_record"))
         self.btn_stop.config(text=self._t("btn_stop"))
         self.btn_play.config(text=self._t("btn_play"))
+        self.btn_pause.config(text=self._t("btn_resume") if self.is_paused else self._t("btn_pause"))
         self.chk_loop.config(text=self._t("loop_play"))
         self.lbl_loop_count.config(text=self._t("loop_count_label"))
         self.lbl_countdown.config(text=self._t("countdown_label"))
@@ -848,6 +865,7 @@ class GamepadMacroApp:
         self.chk_hotkey.config(text=self._t("hotkey_enable"))
         self.lbl_hk_play.config(text=self._t("hk_play_label"))
         self.lbl_hk_rec.config(text=self._t("hk_rec_label"))
+        self.lbl_hk_pause.config(text=self._t("hk_pause_label"))
 
         self.file_frame.config(text=self._t("file_frame"))
         self.btn_open.config(text=self._t("btn_open"))
@@ -860,7 +878,9 @@ class GamepadMacroApp:
         self.chk_auto_scroll.config(text=self._t("auto_scroll"))
         self.lbl_bulk_wait.config(text=self._t("bulk_wait_label"))
 
-        if not self.is_playing and not self.is_recording:
+        if self.is_paused:
+            self._refresh_pause_status_label()
+        elif not self.is_playing and not self.is_recording:
             self.state_label.config(text=self._t("idle"))
         self._update_duration_label()
 
@@ -869,32 +889,41 @@ class GamepadMacroApp:
             self._hk_enabled = bool(self.hotkey_var.get())
             self._hk_play_vk = HOTKEY_VKS.get(self.hk_play_var.get(), 0)
             self._hk_rec_vk = HOTKEY_VKS.get(self.hk_rec_var.get(), 0)
+            self._hk_pause_vk = HOTKEY_VKS.get(self.hk_pause_var.get(), 0)
         state = "readonly" if self.hotkey_var.get() else "disabled"
         if not (self.is_playing or self.is_recording):
             self.hk_play_combo.config(state=state)
             self.hk_rec_combo.config(state=state)
+            self.hk_pause_combo.config(state=state)
 
     def _hotkey_worker(self):
         """バックグラウンドでグローバルホットキーの押下エッジを監視する。"""
         prev_play = False
         prev_rec = False
+        prev_pause = False
         while not self._closing_event.wait(0.03):
             with self._hk_lock:
                 enabled = self._hk_enabled
                 play_vk = self._hk_play_vk
                 rec_vk = self._hk_rec_vk
+                pause_vk = self._hk_pause_vk
             if not enabled:
                 prev_play = False
                 prev_rec = False
+                prev_pause = False
                 continue
             cur_play = is_vk_pressed(play_vk)
             cur_rec = is_vk_pressed(rec_vk)
+            cur_pause = is_vk_pressed(pause_vk)
             if cur_play and not prev_play:
                 self._post_ui(self._on_hotkey_play)
             elif cur_rec and not prev_rec:
                 self._post_ui(self._on_hotkey_record)
+            elif cur_pause and not prev_pause:
+                self._post_ui(self._on_hotkey_pause)
             prev_play = cur_play
             prev_rec = cur_rec
+            prev_pause = cur_pause
 
     def _on_hotkey_play(self):
         if self.is_playing:
@@ -907,6 +936,10 @@ class GamepadMacroApp:
             self.stop_all()
         elif not self.is_playing:
             self.start_recording()
+
+    def _on_hotkey_pause(self):
+        if self.is_playing or self.is_recording:
+            self.toggle_pause()
 
     def _check_disabled_pads_on_startup(self):
         """起動時に無効化されたままの物理パッドが残っていないか確認し、あれば復帰を案内する。"""
@@ -939,6 +972,16 @@ class GamepadMacroApp:
         if not self._closing_event.is_set():
             self._ui_queue.put((func, args))
 
+    def _schedule_highlight(self, line_num, loop_count, is_loop, loop_limit, reset_scroll):
+        """実行行ハイライトを最新1件に集約して予約する（UIキュー溢れ防止）。"""
+        if self._closing_event.is_set():
+            return
+        with self._highlight_lock:
+            prev = self._pending_highlight
+            # reset_scroll が一度立ったら次の描画まで保持する
+            keep_reset = reset_scroll or (prev is not None and prev[4])
+            self._pending_highlight = (line_num, loop_count, is_loop, loop_limit, keep_reset)
+
     def _drain_ui_queue(self):
         """メインスレッド上で UI 更新キューを処理する。"""
         if self._closing_event.is_set():
@@ -952,6 +995,16 @@ class GamepadMacroApp:
                     pass
         except queue.Empty:
             pass
+
+        with self._highlight_lock:
+            hl = self._pending_highlight
+            self._pending_highlight = None
+        if hl is not None:
+            try:
+                self._highlight_line(*hl)
+            except Exception:
+                pass
+
         if not self._closing_event.is_set():
             self.root.after(20, self._drain_ui_queue)
 
@@ -1027,6 +1080,8 @@ class GamepadMacroApp:
             self.hk_play_var.set(data["hk_play"])
         if data.get("hk_rec") in HOTKEY_VKS:
             self.hk_rec_var.set(data["hk_rec"])
+        if data.get("hk_pause") in HOTKEY_VKS:
+            self.hk_pause_var.set(data["hk_pause"])
 
         saved_file = data.get("current_file")
         if isinstance(saved_file, str) and saved_file:
@@ -1068,6 +1123,7 @@ class GamepadMacroApp:
                 "hotkey_enabled": bool(self.hotkey_var.get()),
                 "hk_play": self.hk_play_var.get(),
                 "hk_rec": self.hk_rec_var.get(),
+                "hk_pause": self.hk_pause_var.get(),
                 "current_file": self.current_file,
             }
             with open(STATE_FILE, "w", encoding="utf-8") as f:
@@ -1100,13 +1156,17 @@ class GamepadMacroApp:
 
     def _disconnect_virtual_gamepad(self):
         with self._vgamepad_lock:
-            if self.gamepad_out is not None:
+            pad = self.gamepad_out
+            if pad is not None:
                 try:
                     self._release_all_virtual_buttons()
                 except Exception:
                     pass
+                # バックグラウンドスレッドからの gc.collect() は Tkinter/Tcl オブジェクトを
+                # 別スレッドで破棄してヒープ破損 (0xC0000374) を起こすため呼ばない。
+                # 参照を外すだけで VX360Gamepad.__del__ が即座に実行される。
                 self.gamepad_out = None
-                gc.collect()
+                del pad
 
     def _build_ui(self):
         pad = {"padx": 10, "pady": 4}
@@ -1199,18 +1259,6 @@ class GamepadMacroApp:
         )
         self.btn_record.pack(side="left", padx=(0, 6))
 
-        self.btn_stop = tk.Button(
-            btn_row1,
-            text="■ 停止 (Stop)",
-            bg="#5a6268",
-            fg="white",
-            font=("Meiryo", 9, "bold"),
-            width=11,
-            state="disabled",
-            command=self.stop_all,
-        )
-        self.btn_stop.pack(side="left", padx=(0, 8))
-
         self.btn_play = tk.Button(
             btn_row1,
             text="▶ 再生 (Play)",
@@ -1220,36 +1268,64 @@ class GamepadMacroApp:
             width=14,
             command=self.start_playing,
         )
-        self.btn_play.pack(side="left", padx=(0, 8))
+        self.btn_play.pack(side="left", padx=(0, 6))
+
+        self.btn_pause = tk.Button(
+            btn_row1,
+            text="⏸ 一時停止",
+            bg="#d97706",
+            fg="white",
+            font=("Meiryo", 9, "bold"),
+            width=12,
+            state="disabled",
+            command=self.toggle_pause,
+        )
+        self.btn_pause.pack(side="left", padx=(0, 6))
+
+        self.btn_stop = tk.Button(
+            btn_row1,
+            text="■ 停止 (Stop)",
+            bg="#5a6268",
+            fg="white",
+            font=("Meiryo", 9, "bold"),
+            width=12,
+            state="disabled",
+            command=self.stop_all,
+        )
+        self.btn_stop.pack(side="left", padx=(0, 6))
+
+        # 再生オプション行（ループ・開始待機）
+        btn_row1b = ttk.Frame(self.ctrl_frame)
+        btn_row1b.pack(fill="x", pady=(0, 6))
 
         self.loop_var = tk.BooleanVar(value=False)
         self.chk_loop = ttk.Checkbutton(
-            btn_row1,
+            btn_row1b,
             text="ループ再生",
             variable=self.loop_var,
             command=self._on_toggle_loop,
         )
-        self.chk_loop.pack(side="left", padx=(2, 4))
+        self.chk_loop.pack(side="left", padx=(0, 6))
 
-        self.lbl_loop_count = ttk.Label(btn_row1, text="回数(0=無限):")
+        self.lbl_loop_count = ttk.Label(btn_row1b, text="回数(0=無限):")
         self.lbl_loop_count.pack(side="left")
         self.loop_count_var = tk.StringVar(value="0")
         self.loop_count_var.trace_add("write", lambda *_: self._update_duration_label())
         self.loop_count_spin = ttk.Spinbox(
-            btn_row1,
+            btn_row1b,
             from_=0,
             to=99999,
             textvariable=self.loop_count_var,
             width=5,
             state="disabled",
         )
-        self.loop_count_spin.pack(side="left", padx=(3, 8))
+        self.loop_count_spin.pack(side="left", padx=(3, 14))
 
-        self.lbl_countdown = ttk.Label(btn_row1, text="開始待機(秒):")
+        self.lbl_countdown = ttk.Label(btn_row1b, text="開始待機(秒):")
         self.lbl_countdown.pack(side="left")
         self.countdown_var = tk.StringVar(value="0")
         self.countdown_spin = ttk.Spinbox(
-            btn_row1,
+            btn_row1b,
             from_=0,
             to=30,
             textvariable=self.countdown_var,
@@ -1343,10 +1419,10 @@ class GamepadMacroApp:
             btn_row5,
             textvariable=self.hk_play_var,
             values=HOTKEY_NAMES,
-            width=10,
+            width=9,
             state="readonly",
         )
-        self.hk_play_combo.pack(side="left", padx=(4, 10))
+        self.hk_play_combo.pack(side="left", padx=(4, 8))
         self.hk_play_combo.bind("<<ComboboxSelected>>", self._sync_hotkey_config)
 
         self.lbl_hk_rec = ttk.Label(btn_row5, text="記録/停止:")
@@ -1356,11 +1432,24 @@ class GamepadMacroApp:
             btn_row5,
             textvariable=self.hk_rec_var,
             values=HOTKEY_NAMES,
-            width=10,
+            width=9,
             state="readonly",
         )
-        self.hk_rec_combo.pack(side="left", padx=(4, 0))
+        self.hk_rec_combo.pack(side="left", padx=(4, 8))
         self.hk_rec_combo.bind("<<ComboboxSelected>>", self._sync_hotkey_config)
+
+        self.lbl_hk_pause = ttk.Label(btn_row5, text="一時停止/再開:")
+        self.lbl_hk_pause.pack(side="left")
+        self.hk_pause_var = tk.StringVar(value="F11")
+        self.hk_pause_combo = ttk.Combobox(
+            btn_row5,
+            textvariable=self.hk_pause_var,
+            values=HOTKEY_NAMES,
+            width=9,
+            state="readonly",
+        )
+        self.hk_pause_combo.pack(side="left", padx=(4, 0))
+        self.hk_pause_combo.bind("<<ComboboxSelected>>", self._sync_hotkey_config)
 
         # ファイル操作エリア
         self.file_frame = ttk.LabelFrame(self.root, text="マクロファイル操作（メモ帳などで編集可能）", padding=6)
@@ -1494,17 +1583,21 @@ class GamepadMacroApp:
     def _poll_controller_status(self):
         if self._closing_event.is_set():
             return
-        idx = self.port_var.get()
-        mode = self.mode_var.get()
-        pressed, detected = get_controller_state(idx, mode)
-        if pressed is None:
-            self.conn_label.config(text=self._t("disconnected", idx=idx), foreground="#d9534f")
-        else:
-            btns = ", ".join(sorted(pressed)) if pressed else self._t("none_input")
-            self.conn_label.config(
-                text=self._t("connected", idx=idx, detected=detected, btns=btns),
-                foreground="#28a745",
-            )
+        if not self._device_swap_event.is_set():
+            try:
+                idx = self.port_var.get()
+                mode = self.mode_var.get()
+                pressed, detected = get_controller_state(idx, mode)
+                if pressed is None:
+                    self.conn_label.config(text=self._t("disconnected", idx=idx), foreground="#d9534f")
+                else:
+                    btns = ", ".join(sorted(pressed)) if pressed else self._t("none_input")
+                    self.conn_label.config(
+                        text=self._t("connected", idx=idx, detected=detected, btns=btns),
+                        foreground="#28a745",
+                    )
+            except Exception:
+                pass
         if not self._closing_event.is_set():
             self.root.after(150, self._poll_controller_status)
 
@@ -1512,6 +1605,7 @@ class GamepadMacroApp:
         if running:
             self.btn_record.config(state="disabled")
             self.btn_play.config(state="disabled")
+            self.btn_pause.config(state="normal", text=self._t("btn_pause"), bg="#d97706")
             self.btn_stop.config(state="normal")
             self.loop_count_spin.config(state="disabled")
             self.countdown_spin.config(state="disabled")
@@ -1520,9 +1614,11 @@ class GamepadMacroApp:
             self.btn_wait_plus.config(state="disabled")
             self.hk_play_combo.config(state="disabled")
             self.hk_rec_combo.config(state="disabled")
+            self.hk_pause_combo.config(state="disabled")
         else:
             self.btn_record.config(state="normal")
             self.btn_play.config(state="normal")
+            self.btn_pause.config(state="disabled", text=self._t("btn_pause"), bg="#d97706")
             self.btn_stop.config(state="disabled")
             self.countdown_spin.config(state="normal")
             self._on_toggle_loop()
@@ -1530,6 +1626,52 @@ class GamepadMacroApp:
             self._sync_hotkey_config()
             self.btn_wait_minus.config(state="normal")
             self.btn_wait_plus.config(state="normal")
+
+    def _refresh_pause_status_label(self):
+        """一時停止中のステータスラベルを現在の状態に合わせて更新する。"""
+        if self.is_recording:
+            self.state_label.config(text=self._t("paused_rec_status"), foreground="#e0a800")
+        elif self.is_playing:
+            if self._play_progress is not None:
+                line_num, loop_count, is_loop, loop_limit = self._play_progress
+                if is_loop:
+                    if loop_limit > 0:
+                        txt = self._t("paused_loop_lim", loop=loop_count, limit=loop_limit, line=line_num)
+                    else:
+                        txt = self._t("paused_loop_inf", loop=loop_count, line=line_num)
+                else:
+                    txt = self._t("paused_line", line=line_num)
+                self.state_label.config(text=txt, foreground="#e0a800")
+            else:
+                self.state_label.config(text=self._t("paused_status"), foreground="#e0a800")
+
+    def toggle_pause(self):
+        """再生中または記録中の一時停止／再開を切り替える。"""
+        if not (self.is_playing or self.is_recording):
+            return
+        self.is_paused = not self.is_paused
+        if self.is_paused:
+            self.pause_event.set()
+            self.btn_pause.config(text=self._t("btn_resume"), bg="#17a2b8")
+            self._refresh_pause_status_label()
+        else:
+            self.btn_pause.config(text=self._t("btn_pause"), bg="#d97706")
+            if self.is_recording:
+                self.state_label.config(text=self._t("recording_status"), foreground="#d9534f")
+            elif self.is_playing:
+                if self._play_progress is not None:
+                    line_num, loop_count, is_loop, loop_limit = self._play_progress
+                    if is_loop:
+                        if loop_limit > 0:
+                            txt = self._t("playing_loop_lim", loop=loop_count, limit=loop_limit, line=line_num)
+                        else:
+                            txt = self._t("playing_loop_inf", loop=loop_count, line=line_num)
+                    else:
+                        txt = self._t("playing_line", line=line_num)
+                    self.state_label.config(text=txt, foreground="#28a745")
+                else:
+                    self.state_label.config(text=self._t("playing_status"), foreground="#28a745")
+            self.pause_event.clear()
 
     def adjust_all_waits(self, delta):
         """エディタ内のすべての WAIT 行の秒数を delta 秒だけ一括で増減する。"""
@@ -1568,7 +1710,7 @@ class GamepadMacroApp:
         self._update_window_title()
 
     def start_recording(self):
-        if self.is_recording or self.is_playing:
+        if self.is_recording or self.is_playing or self._is_restoring:
             return
         if not self._confirm_save_if_dirty():
             return
@@ -1583,7 +1725,9 @@ class GamepadMacroApp:
             return
 
         self.is_recording = True
+        self.is_paused = False
         self.stop_event.clear()
+        self.pause_event.clear()
         self._update_buttons_state(True)
         self.state_label.config(text=self._t("recording_status"), foreground="#d9534f")
 
@@ -1603,6 +1747,12 @@ class GamepadMacroApp:
         t.start()
 
     def _record_worker(self, idx, mode, wait_first=True, record_sticks=False):
+        try:
+            self._record_worker_body(idx, mode, wait_first, record_sticks)
+        finally:
+            self._post_ui(self._on_worker_finished)
+
+    def _record_worker_body(self, idx, mode, wait_first=True, record_sticks=False):
         prev_pressed, prev_ls, prev_rs, _ = get_controller_state_full(idx, mode)
         if prev_pressed is None:
             prev_pressed = set()
@@ -1624,6 +1774,42 @@ class GamepadMacroApp:
             )
 
         while not self.stop_event.is_set():
+            if self.pause_event.is_set():
+                paused_elapsed = 0.0
+                if started:
+                    now = time.perf_counter()
+                    need_release = bool(prev_pressed) or (
+                        record_sticks and (prev_ls != (0.0, 0.0) or prev_rs != (0.0, 0.0))
+                    )
+                    if need_release:
+                        elapsed = now - last_event_time
+                        if elapsed >= 0.001:
+                            self._post_ui(self._append_text, f"WAIT {elapsed:.3f}\n")
+                        for btn in sorted(prev_pressed):
+                            self._post_ui(self._append_text, f"RELEASE {btn}\n")
+                        if record_sticks and prev_ls != (0.0, 0.0):
+                            self._post_ui(self._append_text, "LSTICK 0.00 0.00\n")
+                        if record_sticks and prev_rs != (0.0, 0.0):
+                            self._post_ui(self._append_text, "RSTICK 0.00 0.00\n")
+                        prev_pressed = set()
+                        prev_ls = (0.0, 0.0)
+                        prev_rs = (0.0, 0.0)
+                        paused_elapsed = 0.0
+                    else:
+                        paused_elapsed = now - last_event_time
+                while self.pause_event.is_set() and not self.stop_event.is_set():
+                    self.stop_event.wait(0.02)
+                if self.stop_event.is_set():
+                    break
+                resumed_pressed, resumed_ls, resumed_rs, _ = get_controller_state_full(idx, mode)
+                if resumed_pressed is not None:
+                    prev_pressed = resumed_pressed
+                    prev_ls = resumed_ls
+                    prev_rs = resumed_rs
+                if started:
+                    last_event_time = time.perf_counter() - paused_elapsed
+                continue
+
             curr_pressed, curr_ls, curr_rs, _ = get_controller_state_full(idx, mode)
             if curr_pressed is None:
                 time.sleep(0.01)
@@ -1675,8 +1861,6 @@ class GamepadMacroApp:
             if record_sticks and prev_rs != (0.0, 0.0):
                 self._post_ui(self._append_text, "RSTICK 0.00 0.00\n")
 
-        self._post_ui(self._on_worker_finished)
-
     def _append_text(self, line):
         self.text_area.insert(tk.END, line)
         if self.auto_scroll_var.get():
@@ -1705,8 +1889,12 @@ class GamepadMacroApp:
             # 自動入替OFFなら従来通り仮想パッドを常時接続
             self._connect_virtual_gamepad()
 
-    def _set_status_async(self, text, color="gray"):
-        self._post_ui(lambda: self.state_label.config(text=text, foreground=color))
+    def _set_status_async(self, text, color="gray", respect_pause=False):
+        def _apply():
+            if respect_pause and self.is_paused:
+                return
+            self.state_label.config(text=text, foreground=color)
+        self._post_ui(_apply)
 
     def _wait_xinput_slot0(self, want_connected, timeout=1.5, abort_on_stop=False):
         """ポート0 (1P) の接続状態が want_connected になるまで最大 timeout 秒待機する。"""
@@ -1726,54 +1914,58 @@ class GamepadMacroApp:
         親デバイスが存在する場合は親のみを無効化し、子・孫デバイスの不整合を防ぐ。
         戻り値: (ok: bool, error_message: str | None)
         """
-        with self._device_lock:
-            self._disconnect_virtual_gamepad()
+        self._device_swap_event.set()
+        try:
+            with self._device_lock:
+                self._disconnect_virtual_gamepad()
 
-            controllers, adapters = find_physical_gamepad_devices()
-            disabled = []
+                controllers, adapters = find_physical_gamepad_devices()
+                disabled = []
 
-            # 1) 最も安全な HID 層 (tier 1: XINPUT 互換 HID デバイス) から1階層ずつ無効化し、
-            #    ポート0が空いた時点で止める（親の XboxComposite / USB 接続を切らないため復帰が確実）
-            for tier in (1, 2, 3):
-                if self.stop_event.is_set() or get_xinput_state(0) is None:
-                    break
-                tier_ids = [iid for iid in controllers if _device_tier(iid) == tier]
-                if not tier_ids:
-                    continue
-                disabled_in_tier = False
-                for iid in tier_ids:
-                    if self.stop_event.is_set():
+                # 1) 最も安全な HID 層 (tier 1: XINPUT 互換 HID デバイス) から1階層ずつ無効化し、
+                #    ポート0が空いた時点で止める（親の XboxComposite / USB 接続を切らないため復帰が確実）
+                for tier in (1, 2, 3):
+                    if self.stop_event.is_set() or get_xinput_state(0) is None:
                         break
-                    ok, _ = set_pnp_device_enabled(iid, enable=False)
-                    if ok:
-                        disabled.append(iid)
-                        disabled_in_tier = True
-                if disabled_in_tier:
-                    self._wait_xinput_slot0(want_connected=False, timeout=1.2, abort_on_stop=True)
+                    tier_ids = [iid for iid in controllers if _device_tier(iid) == tier]
+                    if not tier_ids:
+                        continue
+                    disabled_in_tier = False
+                    for iid in tier_ids:
+                        if self.stop_event.is_set():
+                            break
+                        ok, _ = set_pnp_device_enabled(iid, enable=False)
+                        if ok:
+                            disabled.append(iid)
+                            disabled_in_tier = True
+                    if disabled_in_tier:
+                        self._wait_xinput_slot0(want_connected=False, timeout=1.2, abort_on_stop=True)
 
-            # 2) まだポート0が空いていなければ無線アダプターも無効化（フォールバック）
-            if not self.stop_event.is_set() and get_xinput_state(0) is not None and adapters:
-                for iid in adapters:
-                    if self.stop_event.is_set():
-                        break
-                    ok, _ = set_pnp_device_enabled(iid, enable=False)
-                    if ok:
-                        disabled.append(iid)
-                self._wait_xinput_slot0(want_connected=False, timeout=1.5, abort_on_stop=True)
+                # 2) まだポート0が空いていなければ無線アダプターも無効化（フォールバック）
+                if not self.stop_event.is_set() and get_xinput_state(0) is not None and adapters:
+                    for iid in adapters:
+                        if self.stop_event.is_set():
+                            break
+                        ok, _ = set_pnp_device_enabled(iid, enable=False)
+                        if ok:
+                            disabled.append(iid)
+                    self._wait_xinput_slot0(want_connected=False, timeout=1.5, abort_on_stop=True)
 
-            self.disabled_device_ids = disabled
+                self.disabled_device_ids = disabled
 
-            if self.stop_event.is_set():
-                return False, None
+                if self.stop_event.is_set():
+                    return False, None
 
-            # 3) 仮想コントローラーを接続して1Pとして認識させる
-            if not self._connect_virtual_gamepad():
-                return False, self.vgamepad_error or "仮想コントローラーの接続に失敗しました。"
+                # 3) 仮想コントローラーを接続して1Pとして認識させる
+                if not self._connect_virtual_gamepad():
+                    return False, self.vgamepad_error or "仮想コントローラーの接続に失敗しました。"
 
-            self._wait_xinput_slot0(want_connected=True, timeout=1.5, abort_on_stop=True)
-            # ゲーム側が新しい1Pコントローラーを認識するための待機
-            self._precise_wait(1.25)
-            return True, None
+                self._wait_xinput_slot0(want_connected=True, timeout=1.5, abort_on_stop=True)
+                # ゲーム側が新しい1Pコントローラーを認識するための待機
+                self._precise_wait(1.25)
+                return True, None
+        finally:
+            self._device_swap_event.clear()
 
     def _enable_and_wait_physical_1p(self, extra_ids=None):
         """
@@ -1825,24 +2017,30 @@ class GamepadMacroApp:
 
     def _restore_physical_1p(self):
         """仮想パッドを切断し、無効化していた物理パッドを親→子の順に再有効化して1Pに戻す。"""
-        with self._device_lock:
-            disabled_snapshot = list(self.disabled_device_ids)
-            if not disabled_snapshot and self.gamepad_out is None:
-                return
-            if disabled_snapshot or find_disabled_gamepad_devices():
-                # 1) まず仮想パッドを切断し、ポート0が確実に空くまで待機する
-                self._disconnect_virtual_gamepad()
-                self._wait_xinput_slot0(want_connected=False, timeout=2.0, abort_on_stop=False)
-                time.sleep(0.3)
+        self._device_swap_event.set()
+        try:
+            with self._device_lock:
+                disabled_snapshot = list(self.disabled_device_ids)
+                if not disabled_snapshot and self.gamepad_out is None:
+                    return
+                if disabled_snapshot or find_disabled_gamepad_devices():
+                    # 1) まず仮想パッドを切断し、ポート0が確実に空くまで待機する
+                    self._disconnect_virtual_gamepad()
+                    self._wait_xinput_slot0(want_connected=False, timeout=2.0, abort_on_stop=False)
+                    time.sleep(0.3)
 
-                # 2) 物理パッドを親→子の順に再有効化し、1P復帰まで確実に待つ
-                self._enable_and_wait_physical_1p(disabled_snapshot)
-                self.disabled_device_ids = []
+                    # 2) 物理パッドを親→子の順に再有効化し、1P復帰まで確実に待つ
+                    self._enable_and_wait_physical_1p(disabled_snapshot)
+                    self.disabled_device_ids = []
+        finally:
+            self._device_swap_event.clear()
 
     def manual_restore_physical_pad(self):
         """万が一物理パッドが無効化されたまま／未接続になった場合の手動復帰ボタン。"""
         if self.is_playing:
             self.stop_all()
+            return
+        if self.is_recording or self._is_restoring:
             return
         if not self.is_admin_user:
             messagebox.showwarning(
@@ -1851,32 +2049,45 @@ class GamepadMacroApp:
             )
             return
 
+        self._is_restoring = True
         auto_swap = bool(self.auto_swap_var.get())
 
-        def _worker():
-            self._set_status_async(self._t("restoring_pad"), "#007bff")
-            self._disconnect_virtual_gamepad()
-            self._wait_xinput_slot0(want_connected=False, timeout=2.0, abort_on_stop=False)
-            time.sleep(0.3)
-            with self._device_lock:
-                disabled_snapshot = list(self.disabled_device_ids)
-                restored = self._enable_and_wait_physical_1p(disabled_snapshot)
-                self.disabled_device_ids = []
-            if not auto_swap:
-                self._connect_virtual_gamepad()
-            self._set_status_async(self._t("idle"), "#aaaaaa" if self.dark_mode_var.get() else "#555555")
-            self._post_ui(
-                messagebox.showinfo,
+        def _on_restore_done(restored):
+            self._is_restoring = False
+            if not self.is_playing and not self.is_recording:
+                self.state_label.config(
+                    text=self._t("idle"),
+                    foreground="#aaaaaa" if self.dark_mode_var.get() else "#555555",
+                )
+            messagebox.showinfo(
                 self._t("restore_done_title"),
                 self._t("restore_done_msg", count=restored) if restored > 0 else self._t("restore_none_msg"),
             )
+
+        def _worker():
+            restored = 0
+            self._device_swap_event.set()
+            try:
+                self._set_status_async(self._t("restoring_pad"), "#007bff")
+                self._disconnect_virtual_gamepad()
+                self._wait_xinput_slot0(want_connected=False, timeout=2.0, abort_on_stop=False)
+                time.sleep(0.3)
+                with self._device_lock:
+                    disabled_snapshot = list(self.disabled_device_ids)
+                    restored = self._enable_and_wait_physical_1p(disabled_snapshot)
+                    self.disabled_device_ids = []
+                if not auto_swap:
+                    self._connect_virtual_gamepad()
+            finally:
+                self._device_swap_event.clear()
+                self._post_ui(_on_restore_done, restored)
 
         t = threading.Thread(target=_worker, daemon=True)
         self._active_worker = t
         t.start()
 
     def start_playing(self):
-        if self.is_recording or self.is_playing:
+        if self.is_recording or self.is_playing or self._is_restoring:
             return
         if not HAS_VGAMEPAD:
             messagebox.showerror(self._t("err_play_title"), self._t("err_no_vgamepad"))
@@ -1939,7 +2150,10 @@ class GamepadMacroApp:
             return
 
         self.is_playing = True
+        self.is_paused = False
+        self._play_progress = None
         self.stop_event.clear()
+        self.pause_event.clear()
         self._update_buttons_state(True)
         if countdown_sec > 0:
             self.state_label.config(
@@ -1960,30 +2174,65 @@ class GamepadMacroApp:
         self._active_worker = t
         t.start()
 
-    def _precise_wait(self, seconds):
-        end_time = time.perf_counter() + seconds
-        while not self.stop_event.is_set():
-            remaining = end_time - time.perf_counter()
+    def _precise_wait(self, seconds, pauseable=False, on_pause=None, on_resume=None):
+        remaining = float(seconds)
+        last = time.perf_counter()
+        while remaining > 0 and not self.stop_event.is_set():
+            if pauseable and self.pause_event.is_set():
+                if on_pause is not None:
+                    on_pause()
+                while self.pause_event.is_set() and not self.stop_event.is_set():
+                    self.stop_event.wait(0.02)
+                if self.stop_event.is_set():
+                    return
+                if on_resume is not None:
+                    on_resume()
+                last = time.perf_counter()
+                continue
+            now = time.perf_counter()
+            remaining -= now - last
+            last = now
             if remaining <= 0:
                 break
             time.sleep(min(0.005, remaining))
+
+    def _apply_virtual_state(self, held_buttons, lt_val, rt_val, lstick, rstick):
+        """一時停止解除時に、停止直前のボタン・トリガー・スティック状態を復元する。"""
+        with self._vgamepad_lock:
+            if not self.gamepad_out:
+                return
+            try:
+                for target in held_buttons:
+                    if target in VG_BUTTON_MAP:
+                        self.gamepad_out.press_button(button=VG_BUTTON_MAP[target])
+                self.gamepad_out.left_trigger_float(value_float=lt_val)
+                self.gamepad_out.right_trigger_float(value_float=rt_val)
+                self.gamepad_out.left_joystick_float(x_value_float=lstick[0], y_value_float=lstick[1])
+                self.gamepad_out.right_joystick_float(x_value_float=rstick[0], y_value_float=rstick[1])
+                self.gamepad_out.update()
+            except Exception:
+                pass
 
     def _release_all_virtual_buttons(self):
         with self._vgamepad_lock:
             if not self.gamepad_out:
                 return
-            for btn_code in VG_BUTTON_MAP.values():
-                self.gamepad_out.release_button(button=btn_code)
-            self.gamepad_out.left_trigger_float(value_float=0.0)
-            self.gamepad_out.right_trigger_float(value_float=0.0)
-            self.gamepad_out.left_joystick_float(x_value_float=0.0, y_value_float=0.0)
-            self.gamepad_out.right_joystick_float(x_value_float=0.0, y_value_float=0.0)
-            self.gamepad_out.update()
+            try:
+                for btn_code in VG_BUTTON_MAP.values():
+                    self.gamepad_out.release_button(button=btn_code)
+                self.gamepad_out.left_trigger_float(value_float=0.0)
+                self.gamepad_out.right_trigger_float(value_float=0.0)
+                self.gamepad_out.left_joystick_float(x_value_float=0.0, y_value_float=0.0)
+                self.gamepad_out.right_joystick_float(x_value_float=0.0, y_value_float=0.0)
+                self.gamepad_out.update()
+            except Exception:
+                pass
 
     def _highlight_line(self, line_num, loop_count=1, is_loop=False, loop_limit=0, reset_scroll=False):
         """実行中の行をハイライトし、自動スクロールする（UIスレッドから実行）。"""
         if not self.is_playing:
             return
+        self._play_progress = (line_num, loop_count, is_loop, loop_limit)
         self.text_area.tag_remove("current_line", "1.0", tk.END)
         start_idx = f"{line_num}.0"
         end_idx = f"{line_num + 1}.0"
@@ -1996,6 +2245,10 @@ class GamepadMacroApp:
             else:
                 self.text_area.see(f"{line_num + 3}.0")
                 self.text_area.see(start_idx)
+
+        if self.is_paused:
+            self._refresh_pause_status_label()
+            return
 
         if is_loop:
             if loop_limit > 0:
@@ -2027,16 +2280,47 @@ class GamepadMacroApp:
     def _play_worker(self, commands, loop, loop_limit=0, auto_swap=False, jitter_sec=0.0, countdown_sec=0.0):
         loop_count = 0
         swapped = False
+        held_buttons = set()
+        lt_val = 0.0
+        rt_val = 0.0
+        lstick = (0.0, 0.0)
+        rstick = (0.0, 0.0)
+
+        def _on_pause():
+            self._release_all_virtual_buttons()
+
+        def _on_resume():
+            self._apply_virtual_state(held_buttons, lt_val, rt_val, lstick, rstick)
+
+        def _wait_if_paused():
+            if not self.pause_event.is_set():
+                return
+            _on_pause()
+            while self.pause_event.is_set() and not self.stop_event.is_set():
+                self.stop_event.wait(0.02)
+            if not self.stop_event.is_set():
+                _on_resume()
+
         try:
             # 開始前カウントダウン
             if countdown_sec > 0:
-                deadline = time.perf_counter() + countdown_sec
-                while not self.stop_event.is_set():
-                    rem = deadline - time.perf_counter()
+                rem = float(countdown_sec)
+                last = time.perf_counter()
+                while rem > 0 and not self.stop_event.is_set():
+                    if self.pause_event.is_set():
+                        while self.pause_event.is_set() and not self.stop_event.is_set():
+                            self.stop_event.wait(0.02)
+                        if self.stop_event.is_set():
+                            return
+                        last = time.perf_counter()
+                        continue
+                    now = time.perf_counter()
+                    rem -= now - last
+                    last = now
                     if rem <= 0:
                         break
                     disp = int(rem) + 1 if rem >= 1.0 else round(rem, 1)
-                    self._set_status_async(self._t("countdown_status", sec=disp), "#e0a800")
+                    self._set_status_async(self._t("countdown_status", sec=disp), "#e0a800", respect_pause=True)
                     time.sleep(min(0.1, rem))
                 if self.stop_event.is_set():
                     return
@@ -2053,10 +2337,10 @@ class GamepadMacroApp:
             while not self.stop_event.is_set():
                 loop_count += 1
                 for idx, (line_num, cmd, arg) in enumerate(commands):
+                    _wait_if_paused()
                     if self.stop_event.is_set():
                         break
-                    self._post_ui(
-                        self._highlight_line,
+                    self._schedule_highlight(
                         line_num,
                         loop_count,
                         loop,
@@ -2065,17 +2349,20 @@ class GamepadMacroApp:
                     )
                     if cmd == "WAIT":
                         wait_sec = arg + random.uniform(0.0, jitter_sec) if jitter_sec > 0.0 else arg
-                        self._precise_wait(wait_sec)
+                        self._precise_wait(wait_sec, pauseable=True, on_pause=_on_pause, on_resume=_on_resume)
                     elif cmd == "PRESS":
                         target = DINPUT_TO_XBOX.get(arg, arg)
                         with self._vgamepad_lock:
                             if self.gamepad_out is None:
                                 break
                             if target == "LT":
+                                lt_val = 1.0
                                 self.gamepad_out.left_trigger_float(value_float=1.0)
                             elif target == "RT":
+                                rt_val = 1.0
                                 self.gamepad_out.right_trigger_float(value_float=1.0)
                             elif target in VG_BUTTON_MAP:
+                                held_buttons.add(target)
                                 self.gamepad_out.press_button(button=VG_BUTTON_MAP[target])
                             self.gamepad_out.update()
                     elif cmd == "RELEASE":
@@ -2084,14 +2371,18 @@ class GamepadMacroApp:
                             if self.gamepad_out is None:
                                 break
                             if target == "LT":
+                                lt_val = 0.0
                                 self.gamepad_out.left_trigger_float(value_float=0.0)
                             elif target == "RT":
+                                rt_val = 0.0
                                 self.gamepad_out.right_trigger_float(value_float=0.0)
                             elif target in VG_BUTTON_MAP:
+                                held_buttons.discard(target)
                                 self.gamepad_out.release_button(button=VG_BUTTON_MAP[target])
                             self.gamepad_out.update()
                     elif cmd == "LSTICK":
                         x, y = arg
+                        lstick = (x, y)
                         with self._vgamepad_lock:
                             if self.gamepad_out is None:
                                 break
@@ -2099,6 +2390,7 @@ class GamepadMacroApp:
                             self.gamepad_out.update()
                     elif cmd == "RSTICK":
                         x, y = arg
+                        rstick = (x, y)
                         with self._vgamepad_lock:
                             if self.gamepad_out is None:
                                 break
@@ -2114,22 +2406,41 @@ class GamepadMacroApp:
 
                 # ループ折り返し時にもランダムな微小待機を入れて周回間隔をずらす
                 if not self.stop_event.is_set() and jitter_sec > 0.0:
-                    self._precise_wait(random.uniform(0.0, jitter_sec))
+                    self._precise_wait(
+                        random.uniform(0.0, jitter_sec),
+                        pauseable=True,
+                        on_pause=_on_pause,
+                        on_resume=_on_resume,
+                    )
+        except Exception:
+            pass
         finally:
-            self._release_all_virtual_buttons()
+            try:
+                self._release_all_virtual_buttons()
+            except Exception:
+                pass
             if auto_swap and swapped:
                 self._set_status_async(self._t("restoring_physical"), "#007bff")
-                self._restore_physical_1p()
+                try:
+                    self._restore_physical_1p()
+                except Exception:
+                    pass
                 # 自動入替ONのときは、物理パッドが未接続だった場合も仮想パッドを切断して元の状態に戻す
                 self._disconnect_virtual_gamepad()
             self._post_ui(self._on_worker_finished)
 
     def stop_all(self):
         self.stop_event.set()
+        self.pause_event.clear()
 
     def _on_worker_finished(self):
         self.is_recording = False
         self.is_playing = False
+        self.is_paused = False
+        self._play_progress = None
+        with self._highlight_lock:
+            self._pending_highlight = None
+        self.pause_event.clear()
         self._clear_highlight()
         self._update_buttons_state(False)
         self._update_duration_label()
@@ -2208,7 +2519,7 @@ class GamepadMacroApp:
         while not self._closing_event.wait(interval_sec):
             if not self._keep_awake_flag:
                 continue
-            if self.is_recording:
+            if self.is_recording or self._device_swap_event.is_set():
                 continue
             try:
                 send_xinput_keepalive(self._closing_event)
@@ -2221,6 +2532,7 @@ class GamepadMacroApp:
         self._save_window_state()
         self._closing_event.set()
         self.stop_event.set()
+        self.pause_event.clear()
         worker = self._active_worker
         if worker is not None and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=5.0)
