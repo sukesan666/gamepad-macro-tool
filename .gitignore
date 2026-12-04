@@ -5,6 +5,7 @@ __pycache__/
 
 # Local user state & personal macro recordings
 window_state.json
+swap_debug.log
 *.txt
 !requirements.txt
 !sample_macro.txt

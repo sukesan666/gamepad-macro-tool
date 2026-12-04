@@ -20,14 +20,20 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+import winreg
 
 from i18n import LANG_CODE_TO_LABEL, LANG_LABEL_TO_CODE, LANGUAGES, tr
 
 try:
     import vgamepad as vg
+    try:
+        from vgamepad.win import vigem_client as _vcli
+    except Exception:
+        _vcli = None
     HAS_VGAMEPAD = True
 except ImportError:
     vg = None
+    _vcli = None
     HAS_VGAMEPAD = False
 
 
@@ -323,26 +329,54 @@ MACRO_HEADER = """# ==========================================
 """
 
 
-def get_xinput_state_full(controller_index=0):
-    """XInputコントローラーのボタンと左右スティック(-1.0〜1.0)を取得する。未接続時はNone。"""
-    if XINPUT_DLL is None:
+def get_xinput_raw_gamepad(controller_index=0):
+    """XInputコントローラーの生の7要素タプルを取得する。未接続または範囲外はNone。"""
+    if XINPUT_DLL is None or not (0 <= controller_index <= 3):
         return None
     state = XINPUT_STATE()
     with _INPUT_API_LOCK:
         res = XINPUT_DLL.XInputGetState(controller_index, ctypes.byref(state))
-    if res != 0:  # 0 = ERROR_SUCCESS
+    if res != 0:
         return None
     gp = state.Gamepad
+    return (
+        int(gp.wButtons),
+        int(gp.bLeftTrigger),
+        int(gp.bRightTrigger),
+        int(gp.sThumbLX),
+        int(gp.sThumbLY),
+        int(gp.sThumbRX),
+        int(gp.sThumbRY),
+    )
+
+
+def get_xinput_state_full(controller_index=0, exclude_slot=None):
+    """XInputコントローラーのボタンと左右スティック(-1.0〜1.0)を取得する。未接続時はNone。"""
+    target_slot = controller_index
+    if exclude_slot is not None and controller_index == exclude_slot:
+        # 指定ポートを自身の仮想パッドが占有している場合、他の物理XInputスロットを探す
+        target_slot = None
+        for s in range(4):
+            if s != exclude_slot and get_xinput_raw_gamepad(s) is not None:
+                target_slot = s
+                break
+        if target_slot is None:
+            return None
+
+    raw = get_xinput_raw_gamepad(target_slot)
+    if raw is None:
+        return None
+    w_buttons, b_lt, b_rt, s_lx, s_ly, s_rx, s_ry = raw
     pressed = set()
     for name, mask in BUTTON_MASKS.items():
-        if gp.wButtons & mask:
+        if w_buttons & mask:
             pressed.add(name)
-    if gp.bLeftTrigger >= TRIGGER_THRESHOLD:
+    if b_lt >= TRIGGER_THRESHOLD:
         pressed.add("LT")
-    if gp.bRightTrigger >= TRIGGER_THRESHOLD:
+    if b_rt >= TRIGGER_THRESHOLD:
         pressed.add("RT")
-    ls = (_norm_xinput_axis(gp.sThumbLX), _norm_xinput_axis(gp.sThumbLY))
-    rs = (_norm_xinput_axis(gp.sThumbRX), _norm_xinput_axis(gp.sThumbRY))
+    ls = (_norm_xinput_axis(s_lx), _norm_xinput_axis(s_ly))
+    rs = (_norm_xinput_axis(s_rx), _norm_xinput_axis(s_ry))
     return pressed, ls, rs
 
 
@@ -393,33 +427,38 @@ def get_directinput_state(joy_index=0):
     return full[0] if full is not None else None
 
 
-def get_controller_state_full(controller_index=0, mode="AUTO"):
+def get_controller_state_full(controller_index=0, mode="AUTO", exclude_xinput_slot=None):
     """
     指定モードでコントローラー状態（ボタン + 左右スティック）を取得する。
     戻り値: (pressed_set, ls, rs, detected_type) または (None, None, None, None)
     """
     if mode == "XInput":
-        f = get_xinput_state_full(controller_index)
+        f = get_xinput_state_full(controller_index, exclude_slot=exclude_xinput_slot)
         return (f[0], f[1], f[2], "XInput") if f is not None else (None, None, None, None)
     if mode == "DirectInput":
         f = get_directinput_state_full(controller_index)
         return (f[0], f[1], f[2], "DirectInput") if f is not None else (None, None, None, None)
 
-    f = get_xinput_state_full(controller_index)
+    f = get_xinput_state_full(controller_index, exclude_slot=exclude_xinput_slot)
     if f is not None:
         return f[0], f[1], f[2], "XInput"
+    # 自身の仮想パッドが controller_index にある場合、winmm (joyGetPosEx) でも同じ仮想パッドを拾うのを防ぐ
+    if exclude_xinput_slot is not None and controller_index == exclude_xinput_slot:
+        return None, None, None, None
     f = get_directinput_state_full(controller_index)
     if f is not None:
         return f[0], f[1], f[2], "DirectInput"
     return None, None, None, None
 
 
-def get_controller_state(controller_index=0, mode="AUTO"):
+def get_controller_state(controller_index=0, mode="AUTO", exclude_xinput_slot=None):
     """
     指定モードでコントローラー状態を取得する。
     戻り値: (pressed_set, detected_type) または (None, None)
     """
-    pressed, _, _, detected = get_controller_state_full(controller_index, mode)
+    pressed, _, _, detected = get_controller_state_full(
+        controller_index, mode, exclude_xinput_slot=exclude_xinput_slot
+    )
     return (pressed, detected) if pressed is not None else (None, None)
 
 
@@ -474,6 +513,19 @@ def parse_macro_text(text):
 # Windows PnP デバイス制御（物理パッドと仮想パッドの1P自動入替用）
 # ==========================================
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+DEBUG_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "swap_debug.log")
+_LAST_PNP_RC = {}  # instance_id -> 直近の pnputil 戻り値（50 = 再起動待ちで操作不可）
+
+
+def _dbg(msg):
+    """1P入替／復帰の診断ログを swap_debug.log に追記する（失敗しても無視、約200KBで切り詰め）。"""
+    try:
+        if os.path.exists(DEBUG_LOG_FILE) and os.path.getsize(DEBUG_LOG_FILE) > 200_000:
+            os.remove(DEBUG_LOG_FILE)
+        with open(DEBUG_LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
 VIRTUAL_DEVICE_EXCLUSIONS = ("PID_028E", "VIGEM", "SYNTHETICGAMEPAD", "ROOT\\SYSTEM")
 NON_GAMEPAD_IDS = ("PID_02F3",)  # Xbox共有ボタン/チャットパッド等のキーボード系I/Fを除外
 NON_GAMEPAD_KEYWORDS = ("KEYBOARD", "キーボード", "AUDIO", "HEADSET", "MICROPHONE", "MOUSE", "マウス")
@@ -609,21 +661,145 @@ def find_physical_gamepad_devices():
     return [iid for _, iid in controllers], adapters
 
 
+def _find_configflag_disabled_gamepads():
+    """
+    レジストリ上で CONFIGFLAG_DISABLED (0x1) が立ったまま幽霊化 (Disconnected) している
+    物理コントローラーの Instance ID 一覧を返す（pnputil /problem に出ないケースの検出用）。
+    """
+    found = []
+    for bus in ("USB", "HID"):
+        base_path = f"SYSTEM\\CurrentControlSet\\Enum\\{bus}"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_path, 0, winreg.KEY_READ) as bus_key:
+                hw_idx = 0
+                while True:
+                    try:
+                        hw_name = winreg.EnumKey(bus_key, hw_idx)
+                        hw_idx += 1
+                    except OSError:
+                        break
+                    hw_up = hw_name.upper()
+                    if "VID_045E" not in hw_up and "GAME" not in hw_up and "XINPUT" not in hw_up:
+                        continue
+                    try:
+                        with winreg.OpenKey(bus_key, hw_name, 0, winreg.KEY_READ) as hw_key:
+                            inst_idx = 0
+                            while True:
+                                try:
+                                    inst_name = winreg.EnumKey(hw_key, inst_idx)
+                                    inst_idx += 1
+                                except OSError:
+                                    break
+                                try:
+                                    with winreg.OpenKey(hw_key, inst_name, 0, winreg.KEY_READ) as inst_key:
+                                        flags, _ = winreg.QueryValueEx(inst_key, "ConfigFlags")
+                                        if not (isinstance(flags, int) and (flags & 0x1)):
+                                            continue
+                                        desc = ""
+                                        cls = ""
+                                        try:
+                                            desc = str(winreg.QueryValueEx(inst_key, "DeviceDesc")[0])
+                                        except OSError:
+                                            pass
+                                        try:
+                                            cls = str(winreg.QueryValueEx(inst_key, "Class")[0])
+                                        except OSError:
+                                            pass
+                                        iid = f"{bus}\\{hw_name}\\{inst_name}"
+                                        dev = {"instance_id": iid, "description": desc, "class_name": cls}
+                                        if _classify_gamepad_device(dev) in ("controller", "adapter"):
+                                            found.append(iid)
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return found
+
+
+def _clear_phantom_disabled_flag(instance_id):
+    """
+    Disconnected 状態で pnputil /enable-device が rc=1167 になるデバイスに対し、
+    CfgMgr32 API で CONFIGFLAG_DISABLED (0x1) を解除する（要管理者権限）。
+    """
+    cleared = False
+    try:
+        cfg = ctypes.windll.CfgMgr32
+        cfg.CM_Locate_DevNodeW.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.LPCWSTR, wintypes.ULONG]
+        cfg.CM_Locate_DevNodeW.restype = wintypes.DWORD
+        cfg.CM_Get_DevNode_Registry_PropertyW.argtypes = [
+            wintypes.DWORD, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
+            ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG), wintypes.ULONG,
+        ]
+        cfg.CM_Get_DevNode_Registry_PropertyW.restype = wintypes.DWORD
+        cfg.CM_Set_DevNode_Registry_PropertyW.argtypes = [
+            wintypes.DWORD, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, wintypes.ULONG,
+        ]
+        cfg.CM_Set_DevNode_Registry_PropertyW.restype = wintypes.DWORD
+        cfg.CM_Enable_DevNode.argtypes = [wintypes.DWORD, wintypes.ULONG]
+        cfg.CM_Enable_DevNode.restype = wintypes.DWORD
+
+        devinst = wintypes.DWORD(0)
+        # CM_LOCATE_DEVNODE_PHANTOM = 1
+        if cfg.CM_Locate_DevNodeW(ctypes.byref(devinst), instance_id, 1) == 0:
+            reg_type = wintypes.ULONG(0)
+            val = wintypes.DWORD(0)
+            size = wintypes.ULONG(ctypes.sizeof(val))
+            # CM_DRP_CONFIGFLAGS = 0x0B
+            if cfg.CM_Get_DevNode_Registry_PropertyW(
+                devinst, 0x0B, ctypes.byref(reg_type), ctypes.byref(val), ctypes.byref(size), 0
+            ) == 0 and (val.value & 0x1):
+                new_val = wintypes.DWORD(val.value & ~0x1)
+                cr = cfg.CM_Set_DevNode_Registry_PropertyW(
+                    devinst, 0x0B, ctypes.byref(new_val), ctypes.sizeof(new_val), 0
+                )
+                _dbg(f"CM_Set_DevNode_Registry_PropertyW({instance_id}) -> cr={cr}")
+                if cr == 0:
+                    cleared = True
+            cfg.CM_Enable_DevNode(devinst, 0)
+    except Exception as e:
+        _dbg(f"_clear_phantom_disabled_flag CfgMgr32 error: {e}")
+
+    if not cleared:
+        try:
+            reg_path = f"SYSTEM\\CurrentControlSet\\Enum\\{instance_id}"
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE, reg_path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
+            ) as k:
+                flags, rtype = winreg.QueryValueEx(k, "ConfigFlags")
+                if isinstance(flags, int) and (flags & 0x1):
+                    winreg.SetValueEx(k, "ConfigFlags", 0, rtype, flags & ~0x1)
+                    cleared = True
+                    _dbg(f"winreg cleared ConfigFlags on {instance_id}")
+        except OSError:
+            pass
+    return cleared
+
+
 def find_disabled_gamepad_devices():
     """無効化されている物理コントローラー／無線アダプターの Instance ID 一覧を上位→下位順で返す。"""
     devices = _enum_pnp_devices("/problem")
+    seen = set()
     result = []
     for dev in devices:
         kind = _classify_gamepad_device(dev)
         if kind in ("controller", "adapter"):
+            iid = dev["instance_id"]
+            seen.add(iid.upper())
             cls_up = dev.get("class_name", "").upper()
-            result.append((_device_tier(dev["instance_id"], cls_up), dev["instance_id"]))
+            result.append((_device_tier(iid, cls_up), iid))
+    for iid in _find_configflag_disabled_gamepads():
+        if iid.upper() not in seen:
+            seen.add(iid.upper())
+            result.append((_device_tier(iid), iid))
     result.sort(key=lambda item: (item[0], item[1]))
     return [iid for _, iid in result]
 
 
 def set_pnp_device_enabled(instance_id, enable=True):
     """pnputil でデバイスの有効化／無効化を行う（要管理者権限）。"""
+    cleared_phantom = _clear_phantom_disabled_flag(instance_id) if enable else False
     action = "/enable-device" if enable else "/disable-device"
     try:
         res = subprocess.run(
@@ -634,9 +810,15 @@ def set_pnp_device_enabled(instance_id, enable=True):
             errors="replace",
             creationflags=CREATE_NO_WINDOW,
         )
-        return res.returncode == 0, (res.stdout + res.stderr).strip()
+        out = (res.stdout + res.stderr).strip()
+        # 3010 = 成功したが再起動推奨。有効化時に幽霊ノードのフラグ解除が成功していた場合も成功扱い
+        ok = res.returncode in (0, 3010) or (enable and cleared_phantom)
+        _LAST_PNP_RC[instance_id] = res.returncode
+        _dbg(f"pnputil {action} {instance_id} -> rc={res.returncode} cleared_phantom={cleared_phantom} {out[:100]!r}")
+        return ok, out
     except OSError as e:
-        return False, str(e)
+        _dbg(f"pnputil {action} {instance_id} -> OSError {e}")
+        return cleared_phantom, str(e)
 
 
 def restart_pnp_device(instance_id):
@@ -685,12 +867,17 @@ class GamepadMacroApp:
 
         self.gamepad_out = None
         self.vgamepad_error = None
+        self._virtual_xinput_slot = None
+        self._last_active_xinput_mask = -1
         self.disabled_device_ids = []
         self._device_lock = threading.Lock()
         self._vgamepad_lock = threading.RLock()
         self._ui_queue = queue.Queue()
         self._active_worker = None
         self._keep_awake_flag = True
+        self._passthrough_enabled = False
+        self._passthrough_port = 0
+        self._passthrough_mode = "AUTO"
 
         # バックグラウンドのホットキー監視用スレッドセーフ設定
         self._hk_lock = threading.Lock()
@@ -718,8 +905,10 @@ class GamepadMacroApp:
         self._drain_ui_queue()
         self._poll_controller_status()
         self._on_toggle_keep_awake()
+        self._sync_passthrough_config()
         threading.Thread(target=self._keepalive_worker, daemon=True).start()
         threading.Thread(target=self._hotkey_worker, daemon=True).start()
+        threading.Thread(target=self._passthrough_worker, daemon=True).start()
         threading.Thread(target=self._check_disabled_pads_on_startup, daemon=True).start()
 
         # 異常終了時も含め、無効化した物理パッドを必ず元に戻す
@@ -858,6 +1047,7 @@ class GamepadMacroApp:
         self.lbl_countdown.config(text=self._t("countdown_label"))
         self.chk_wait_first.config(text=self._t("wait_first"))
         self.chk_record_sticks.config(text=self._t("record_sticks"))
+        self.chk_passthrough.config(text=self._t("passthrough_enable"))
         self.chk_auto_swap.config(text=self._t("auto_swap"))
         self.btn_restore_pad.config(text=self._t("btn_restore_pad"))
         self.chk_jitter.config(text=self._t("jitter_enable"))
@@ -1070,8 +1260,12 @@ class GamepadMacroApp:
             self.wait_first_var.set(data["wait_first"])
         if isinstance(data.get("record_sticks"), bool):
             self.record_sticks_var.set(data["record_sticks"])
+        if isinstance(data.get("passthrough"), bool):
+            self.passthrough_var.set(data["passthrough"])
         if isinstance(data.get("auto_swap"), bool):
             self.auto_swap_var.set(data["auto_swap"])
+            if self.auto_swap_var.get() and self.passthrough_var.get():
+                self.auto_swap_var.set(False)
         if isinstance(data.get("auto_scroll"), bool):
             self.auto_scroll_var.set(data["auto_scroll"])
         if isinstance(data.get("hotkey_enabled"), bool):
@@ -1118,6 +1312,7 @@ class GamepadMacroApp:
                 "jitter_ms": self.jitter_ms_var.get().strip(),
                 "wait_first": bool(self.wait_first_var.get()),
                 "record_sticks": bool(self.record_sticks_var.get()),
+                "passthrough": bool(self.passthrough_var.get()),
                 "auto_swap": bool(self.auto_swap_var.get()),
                 "auto_scroll": bool(self.auto_scroll_var.get()),
                 "hotkey_enabled": bool(self.hotkey_var.get()),
@@ -1139,6 +1334,58 @@ class GamepadMacroApp:
         if not self.auto_swap_var.get():
             self._connect_virtual_gamepad()
 
+    def _probe_virtual_xinput_slot(self):
+        """
+        Windows 11 (GameInput) では vigem_target_x360_get_user_index が物理Xbox Oneパッドと別枠で 0 を返すため、
+        デッドゾーン未満の微小値 (13 -> 29 / 32767 = 0.08%) を一瞬送って実 XInput スロット番号を確実に特定する。
+        """
+        with self._vgamepad_lock:
+            pad = self.gamepad_out
+            if pad is None:
+                self._virtual_xinput_slot = None
+                return None
+            orig_rx = pad.report.sThumbRX
+            try:
+                pad.report.sThumbRX = 13
+                pad.update()
+                time.sleep(0.012)
+                cand1 = {
+                    s for s in range(4)
+                    if (r := get_xinput_raw_gamepad(s)) is not None and r[5] == 13
+                }
+                pad.report.sThumbRX = 29
+                pad.update()
+                time.sleep(0.012)
+                cand2 = {
+                    s for s in range(4)
+                    if (r := get_xinput_raw_gamepad(s)) is not None and r[5] == 29
+                }
+                hits = sorted(cand1 & cand2)
+                self._virtual_xinput_slot = hits[0] if hits else None
+            except Exception:
+                pass
+            finally:
+                try:
+                    pad.report.sThumbRX = orig_rx
+                    pad.update()
+                except Exception:
+                    pass
+            return self._virtual_xinput_slot
+
+    def _get_virtual_xinput_slot(self):
+        """現在接続中の仮想コントローラーが占有している実 XInput スロット番号 (0〜3) を返す。未接続時は None。"""
+        if self.gamepad_out is None:
+            return None
+        mask = 0
+        for s in range(4):
+            if get_xinput_raw_gamepad(s) is not None:
+                mask |= 1 << s
+        if self._virtual_xinput_slot is None or mask != self._last_active_xinput_mask:
+            if not (self.is_playing and not self.is_paused):
+                self._probe_virtual_xinput_slot()
+                self._last_active_xinput_mask = mask
+        return self._virtual_xinput_slot
+
     def _connect_virtual_gamepad(self):
         if not HAS_VGAMEPAD:
             self.vgamepad_error = self._t("err_no_vgamepad")
@@ -1146,25 +1393,56 @@ class GamepadMacroApp:
         with self._vgamepad_lock:
             if self.gamepad_out is not None:
                 return True
+            before = {s for s in range(4) if get_xinput_raw_gamepad(s) is not None}
             try:
                 self.gamepad_out = vg.VX360Gamepad()
                 self.vgamepad_error = None
-                return True
             except Exception as e:
                 self.vgamepad_error = self._t("err_vgamepad_init", err=e)
                 return False
 
+            # 新規出現スロットを待ち、確実に実スロット番号を特定する
+            deadline = time.perf_counter() + 0.35
+            detected = None
+            while time.perf_counter() < deadline:
+                after = {s for s in range(4) if get_xinput_raw_gamepad(s) is not None}
+                diff = sorted(after - before)
+                if diff:
+                    detected = diff[0]
+                    break
+                time.sleep(0.02)
+            if detected is not None:
+                self._virtual_xinput_slot = detected
+                mask = 0
+                for s in range(4):
+                    if get_xinput_raw_gamepad(s) is not None:
+                        mask |= 1 << s
+                self._last_active_xinput_mask = mask
+            else:
+                self._probe_virtual_xinput_slot()
+            return True
+
     def _disconnect_virtual_gamepad(self):
         with self._vgamepad_lock:
             pad = self.gamepad_out
+            self._virtual_xinput_slot = None
+            self._last_active_xinput_mask = -1
             if pad is not None:
                 try:
                     self._release_all_virtual_buttons()
                 except Exception:
                     pass
+                # 参照が残って __del__ が遅延しても確実に即切断するため、明示的にバスから取り外す
+                if _vcli is not None:
+                    try:
+                        busp = getattr(pad, "_busp", None)
+                        devp = getattr(pad, "_devicep", None)
+                        if busp and devp:
+                            _vcli.vigem_target_remove(busp, devp)
+                    except Exception:
+                        pass
                 # バックグラウンドスレッドからの gc.collect() は Tkinter/Tcl オブジェクトを
                 # 別スレッドで破棄してヒープ破損 (0xC0000374) を起こすため呼ばない。
-                # 参照を外すだけで VX360Gamepad.__del__ が即座に実行される。
                 self.gamepad_out = None
                 del pad
 
@@ -1206,6 +1484,7 @@ class GamepadMacroApp:
         self.lbl_port = ttk.Label(top_row, text="入力ポート:")
         self.lbl_port.pack(side="left")
         self.port_var = tk.IntVar(value=0)
+        self.port_var.trace_add("write", lambda *_: self._sync_passthrough_config())
         port_combo = ttk.Combobox(
             top_row, textvariable=self.port_var, values=list(range(16)), width=4, state="readonly"
         )
@@ -1214,6 +1493,7 @@ class GamepadMacroApp:
         self.lbl_mode = ttk.Label(top_row, text="方式:")
         self.lbl_mode.pack(side="left")
         self.mode_var = tk.StringVar(value="AUTO")
+        self.mode_var.trace_add("write", lambda *_: self._sync_passthrough_config())
         mode_combo = ttk.Combobox(
             top_row,
             textvariable=self.mode_var,
@@ -1352,6 +1632,19 @@ class GamepadMacroApp:
             variable=self.record_sticks_var,
         )
         self.chk_record_sticks.pack(side="right")
+
+        # オプション行2b: 仮想パッド常時中継（FF14等で1P入替不要）
+        btn_row2b = ttk.Frame(self.ctrl_frame)
+        btn_row2b.pack(fill="x", pady=(4, 0))
+
+        self.passthrough_var = tk.BooleanVar(value=False)
+        self.chk_passthrough = ttk.Checkbutton(
+            btn_row2b,
+            text="⚡ 待機中は物理パッド入力を仮想パッドへ中継（FF14等で推奨・切替0秒・デバイス無効化なし）",
+            variable=self.passthrough_var,
+            command=self._on_toggle_passthrough,
+        )
+        self.chk_passthrough.pack(side="left")
 
         # オプション行3: 1P自動入替
         btn_row3 = ttk.Frame(self.ctrl_frame)
@@ -1587,7 +1880,8 @@ class GamepadMacroApp:
             try:
                 idx = self.port_var.get()
                 mode = self.mode_var.get()
-                pressed, detected = get_controller_state(idx, mode)
+                vslot = self._get_virtual_xinput_slot()
+                pressed, detected = get_controller_state(idx, mode, exclude_xinput_slot=vslot)
                 if pressed is None:
                     self.conn_label.config(text=self._t("disconnected", idx=idx), foreground="#d9534f")
                 else:
@@ -1645,6 +1939,23 @@ class GamepadMacroApp:
             else:
                 self.state_label.config(text=self._t("paused_status"), foreground="#e0a800")
 
+    def _restore_playing_status_label(self):
+        """再生再開時のステータスラベルを現在の進捗に合わせて更新する。"""
+        if not self.is_playing or self.is_paused:
+            return
+        if self._play_progress is not None:
+            line_num, loop_count, is_loop, loop_limit = self._play_progress
+            if is_loop:
+                if loop_limit > 0:
+                    txt = self._t("playing_loop_lim", loop=loop_count, limit=loop_limit, line=line_num)
+                else:
+                    txt = self._t("playing_loop_inf", loop=loop_count, line=line_num)
+            else:
+                txt = self._t("playing_line", line=line_num)
+            self.state_label.config(text=txt, foreground="#28a745")
+        else:
+            self.state_label.config(text=self._t("playing_status"), foreground="#28a745")
+
     def toggle_pause(self):
         """再生中または記録中の一時停止／再開を切り替える。"""
         if not (self.is_playing or self.is_recording):
@@ -1659,18 +1970,7 @@ class GamepadMacroApp:
             if self.is_recording:
                 self.state_label.config(text=self._t("recording_status"), foreground="#d9534f")
             elif self.is_playing:
-                if self._play_progress is not None:
-                    line_num, loop_count, is_loop, loop_limit = self._play_progress
-                    if is_loop:
-                        if loop_limit > 0:
-                            txt = self._t("playing_loop_lim", loop=loop_count, limit=loop_limit, line=line_num)
-                        else:
-                            txt = self._t("playing_loop_inf", loop=loop_count, line=line_num)
-                    else:
-                        txt = self._t("playing_line", line=line_num)
-                    self.state_label.config(text=txt, foreground="#28a745")
-                else:
-                    self.state_label.config(text=self._t("playing_status"), foreground="#28a745")
+                self._restore_playing_status_label()
             self.pause_event.clear()
 
     def adjust_all_waits(self, delta):
@@ -1716,7 +2016,8 @@ class GamepadMacroApp:
             return
         idx = self.port_var.get()
         mode = self.mode_var.get()
-        pressed, _ = get_controller_state(idx, mode)
+        vslot = self._get_virtual_xinput_slot()
+        pressed, _ = get_controller_state(idx, mode, exclude_xinput_slot=vslot)
         if pressed is None:
             messagebox.showwarning(
                 self._t("warn_disconnected_title"),
@@ -1753,7 +2054,8 @@ class GamepadMacroApp:
             self._post_ui(self._on_worker_finished)
 
     def _record_worker_body(self, idx, mode, wait_first=True, record_sticks=False):
-        prev_pressed, prev_ls, prev_rs, _ = get_controller_state_full(idx, mode)
+        vslot = self._get_virtual_xinput_slot()
+        prev_pressed, prev_ls, prev_rs, _ = get_controller_state_full(idx, mode, exclude_xinput_slot=vslot)
         if prev_pressed is None:
             prev_pressed = set()
             prev_ls = (0.0, 0.0)
@@ -1801,7 +2103,9 @@ class GamepadMacroApp:
                     self.stop_event.wait(0.02)
                 if self.stop_event.is_set():
                     break
-                resumed_pressed, resumed_ls, resumed_rs, _ = get_controller_state_full(idx, mode)
+                resumed_pressed, resumed_ls, resumed_rs, _ = get_controller_state_full(
+                    idx, mode, exclude_xinput_slot=self._get_virtual_xinput_slot()
+                )
                 if resumed_pressed is not None:
                     prev_pressed = resumed_pressed
                     prev_ls = resumed_ls
@@ -1810,7 +2114,9 @@ class GamepadMacroApp:
                     last_event_time = time.perf_counter() - paused_elapsed
                 continue
 
-            curr_pressed, curr_ls, curr_rs, _ = get_controller_state_full(idx, mode)
+            curr_pressed, curr_ls, curr_rs, _ = get_controller_state_full(
+                idx, mode, exclude_xinput_slot=self._get_virtual_xinput_slot()
+            )
             if curr_pressed is None:
                 time.sleep(0.01)
                 continue
@@ -1879,10 +2185,32 @@ class GamepadMacroApp:
         else:
             self.jitter_ms_spin.config(state="disabled")
 
+    def _sync_passthrough_config(self):
+        try:
+            self._passthrough_enabled = bool(self.passthrough_var.get())
+            self._passthrough_port = int(self.port_var.get())
+            self._passthrough_mode = str(self.mode_var.get())
+        except Exception:
+            pass
+
+    def _on_toggle_passthrough(self):
+        if self.passthrough_var.get() and self.auto_swap_var.get():
+            if not (self.is_playing or self.is_recording):
+                self.auto_swap_var.set(False)
+        self._sync_passthrough_config()
+        if not (self.is_playing or self.is_recording):
+            if self.passthrough_var.get():
+                self._connect_virtual_gamepad()
+            elif not self.auto_swap_var.get():
+                self._release_all_virtual_buttons()
+
     def _on_toggle_auto_swap(self):
         if self.is_playing or self.is_recording:
             return
         if self.auto_swap_var.get():
+            if self.passthrough_var.get():
+                self.passthrough_var.set(False)
+                self._sync_passthrough_config()
             # 自動入替ONの待機中は仮想パッドを切断し、物理パッドを1Pに保つ
             self._disconnect_virtual_gamepad()
         else:
@@ -1922,12 +2250,17 @@ class GamepadMacroApp:
                 controllers, adapters = find_physical_gamepad_devices()
                 disabled = []
 
-                # 1) 最も安全な HID 層 (tier 1: XINPUT 互換 HID デバイス) から1階層ずつ無効化し、
-                #    ポート0が空いた時点で止める（親の XboxComposite / USB 接続を切らないため復帰が確実）
-                for tier in (1, 2, 3):
+                # 1) HID 層 (tier 1: XINPUT 互換 HID デバイス) → USB 子I/F (tier 2) の順に無効化し、
+                #    ポート0が空いた時点で止める（tier 3 の XboxComposite 親はシステムデバイスで無効化不可）。
+                for tier in (1, 2):
                     if self.stop_event.is_set() or get_xinput_state(0) is None:
                         break
-                    tier_ids = [iid for iid in controllers if _device_tier(iid) == tier]
+                    tier_ids = [
+                        iid for iid in controllers
+                        if _device_tier(iid) == tier
+                        # 再起動待ち(50)・重要システムデバイス(0xE0000231)で無効化できないと分かったものは時間の無駄なので飛ばす
+                        and _LAST_PNP_RC.get(iid) not in (50, 3758096945)
+                    ]
                     if not tier_ids:
                         continue
                     disabled_in_tier = False
@@ -1952,7 +2285,7 @@ class GamepadMacroApp:
                     self._wait_xinput_slot0(want_connected=False, timeout=1.5, abort_on_stop=True)
 
                 self.disabled_device_ids = disabled
-
+                _dbg(f"switch: disabled={disabled}, stop={self.stop_event.is_set()}")
                 if self.stop_event.is_set():
                     return False, None
 
@@ -1962,7 +2295,7 @@ class GamepadMacroApp:
 
                 self._wait_xinput_slot0(want_connected=True, timeout=1.5, abort_on_stop=True)
                 # ゲーム側が新しい1Pコントローラーを認識するための待機
-                self._precise_wait(1.25)
+                self._precise_wait(0.7)
                 return True, None
         finally:
             self._device_swap_event.clear()
@@ -1973,8 +2306,10 @@ class GamepadMacroApp:
         XInput ポート0 (1P) に復帰するまで確実に待機・必要に応じて再起動する。
         戻り値: 操作対象になったデバイス件数
         """
+        known = set(extra_ids or [])
+        # 記録がある場合は pnputil の列挙(約1秒)を省いて高速化。記録が無い時だけ列挙する
         targets = sorted(
-            set(extra_ids or []) | set(find_disabled_gamepad_devices()),
+            known if known else set(find_disabled_gamepad_devices()),
             key=lambda x: (-_device_tier(x), x),
         )
         restored = 0
@@ -1982,38 +2317,55 @@ class GamepadMacroApp:
             ok, _ = set_pnp_device_enabled(iid, enable=True)
             if ok:
                 restored += 1
-            # 親デバイスを有効化した直後は子デバイスの再列挙を待つ
+            # 親デバイスを有効化した直後は子デバイスの再列挙を少し待つ
             if _device_tier(iid) >= 2 and idx < len(targets) - 1:
-                time.sleep(0.6)
+                time.sleep(0.3)
 
-        # 親の有効化後に遅れて現れた無効状態の関連デバイスがあれば追加で有効化
-        time.sleep(0.25)
+        # 「再起動待ち」(rc=50) や幽霊状態 (rc=1167) でまだ実体化していない場合は、待たずに親の再列挙へ進む
+        if any(_LAST_PNP_RC.get(iid) in (50, 1167) for iid in targets) and get_xinput_state(0) is None:
+            _dbg("enable needs parent restart (rc=50/1167); skip waiting")
+            return restored
+
+        # stop_event が立っていても（停止ボタン・終了時）復帰完了まで必ず待つ（復帰し次第すぐ抜ける）
+        if self._wait_xinput_slot0(want_connected=True, timeout=3.5, abort_on_stop=False):
+            return restored
+
+        # 遅れて現れた無効状態の関連デバイスがあれば追加で有効化
         for iid in find_disabled_gamepad_devices():
             ok, _ = set_pnp_device_enabled(iid, enable=True)
             if ok:
                 restored += 1
-
-        # stop_event が立っていても（停止ボタン・終了時）復帰完了まで必ず待つ
-        if self._wait_xinput_slot0(want_connected=True, timeout=3.5, abort_on_stop=False):
+        if self._wait_xinput_slot0(want_connected=True, timeout=2.0, abort_on_stop=False):
             return restored
 
-        # まだ1Pに戻っていない場合は tier 1 (HID) → tier 2 (&IG_子I/F) の順にリフレッシュを試す
-        controllers, _ = find_physical_gamepad_devices()
-        candidates = sorted(set(targets) | set(controllers), key=lambda x: (_device_tier(x), x))
-        for tier in (1, 2):
-            tier_ids = [iid for iid in candidates if _device_tier(iid) == tier]
-            if not tier_ids:
-                continue
-            restarted = False
-            for iid in tier_ids:
-                ok, _ = restart_pnp_device(iid)
-                if ok:
-                    restored += 1
-                    restarted = True
-            if restarted and self._wait_xinput_slot0(want_connected=True, timeout=3.0, abort_on_stop=False):
-                return restored
-
         return restored
+
+    def _recover_stuck_gamepad(self, extra_ids=None):
+        """
+        再起動保留 (rc=50) やデバイス欠落状態から、ノード削除 (/remove-device) を使わずに安全に復帰を試みる。
+        親の XboxComposite / USB I/F を restart → scan-devices で再列挙し、無効デバイスを有効化する。
+        """
+        def _scan():
+            try:
+                res = subprocess.run(
+                    ["pnputil", "/scan-devices"],
+                    capture_output=True, text=True, encoding="cp932", errors="replace",
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                _dbg(f"pnputil /scan-devices -> rc={res.returncode}")
+            except OSError as e:
+                _dbg(f"pnputil /scan-devices error {e}")
+
+        controllers, adapters = find_physical_gamepad_devices()
+        for iid in sorted(set(controllers) | set(adapters), key=lambda x: (-_device_tier(x), x)):
+            if _device_tier(iid) >= 2:
+                ok, _ = restart_pnp_device(iid)
+                _dbg(f"restart-device {iid} -> ok={ok}")
+        _scan()
+        time.sleep(0.3)
+        for iid in sorted(set(extra_ids or []) | set(find_disabled_gamepad_devices()), key=lambda x: (-_device_tier(x), x)):
+            set_pnp_device_enabled(iid, enable=True)
+        return self._wait_xinput_slot0(want_connected=True, timeout=4.0, abort_on_stop=False)
 
     def _restore_physical_1p(self):
         """仮想パッドを切断し、無効化していた物理パッドを親→子の順に再有効化して1Pに戻す。"""
@@ -2021,17 +2373,29 @@ class GamepadMacroApp:
         try:
             with self._device_lock:
                 disabled_snapshot = list(self.disabled_device_ids)
-                if not disabled_snapshot and self.gamepad_out is None:
-                    return
-                if disabled_snapshot or find_disabled_gamepad_devices():
-                    # 1) まず仮想パッドを切断し、ポート0が確実に空くまで待機する
-                    self._disconnect_virtual_gamepad()
-                    self._wait_xinput_slot0(want_connected=False, timeout=2.0, abort_on_stop=False)
-                    time.sleep(0.3)
+                t0 = time.perf_counter()
+                _dbg(f"restore start: snapshot={disabled_snapshot}, virtual={self.gamepad_out is not None}")
 
-                    # 2) 物理パッドを親→子の順に再有効化し、1P復帰まで確実に待つ
+                # 1) まず仮想パッドを切断し、ポート0が空くまで待機する（空き次第すぐ進む）
+                self._disconnect_virtual_gamepad()
+                freed = self._wait_xinput_slot0(want_connected=False, timeout=2.0, abort_on_stop=False)
+                _dbg(f"virtual removed, slot0 freed={freed} ({time.perf_counter() - t0:.2f}s)")
+
+                # 2) 物理パッドを再有効化し、1P復帰を確認する
+                recovered = False
+                if disabled_snapshot or find_disabled_gamepad_devices():
                     self._enable_and_wait_physical_1p(disabled_snapshot)
-                    self.disabled_device_ids = []
+                    recovered = get_xinput_state(0) is not None
+                    _dbg(f"enable done: slot0={recovered} ({time.perf_counter() - t0:.2f}s)")
+                    if not recovered:
+                        recovered = self._recover_stuck_gamepad(disabled_snapshot)
+                        _dbg(f"recover stuck: slot0={recovered} ({time.perf_counter() - t0:.2f}s)")
+                else:
+                    recovered = True
+
+                # 復帰を確認できた時は記録を消す。失敗時は無効デバイスだけ残し、次回の停止／終了で再試行する
+                self.disabled_device_ids = [] if recovered else list(find_disabled_gamepad_devices())
+                _dbg(f"restore end: recovered={recovered} ({time.perf_counter() - t0:.2f}s)")
         finally:
             self._device_swap_event.clear()
 
@@ -2075,6 +2439,9 @@ class GamepadMacroApp:
                 with self._device_lock:
                     disabled_snapshot = list(self.disabled_device_ids)
                     restored = self._enable_and_wait_physical_1p(disabled_snapshot)
+                    if get_xinput_state(0) is None:
+                        if self._recover_stuck_gamepad(disabled_snapshot):
+                            restored = max(restored, 1)
                     self.disabled_device_ids = []
                 if not auto_swap:
                     self._connect_virtual_gamepad()
@@ -2287,10 +2654,35 @@ class GamepadMacroApp:
         rstick = (0.0, 0.0)
 
         def _on_pause():
+            nonlocal swapped
             self._release_all_virtual_buttons()
+            if auto_swap and swapped:
+                self._set_status_async(self._t("restoring_physical"), "#007bff")
+                try:
+                    self._restore_physical_1p()
+                except Exception:
+                    pass
+                self._disconnect_virtual_gamepad()
+                swapped = False
+                if self.is_paused and not self.stop_event.is_set():
+                    self._post_ui(self._refresh_pause_status_label)
 
         def _on_resume():
+            nonlocal swapped
+            if self.stop_event.is_set():
+                return
+            if auto_swap and not swapped:
+                self._set_status_async(self._t("switching_virtual"), "#007bff")
+                swapped = True
+                ok, err = self._switch_to_virtual_1p()
+                if not ok:
+                    self.stop_event.set()
+                    if err:
+                        self._post_ui(messagebox.showerror, self._t("err_swap_title"), err)
+                    return
             self._apply_virtual_state(held_buttons, lt_val, rt_val, lstick, rstick)
+            if not self.stop_event.is_set():
+                self._post_ui(self._restore_playing_status_label)
 
         def _wait_if_paused():
             if not self.pause_event.is_set():
@@ -2333,6 +2725,9 @@ class GamepadMacroApp:
                     if err:
                         self._post_ui(messagebox.showerror, self._t("err_swap_title"), err)
                     return
+            else:
+                # 中継モード等で押されていたボタンを一旦リセットしてからマクロを開始する
+                self._release_all_virtual_buttons()
 
             while not self.stop_event.is_set():
                 loop_count += 1
@@ -2512,6 +2907,95 @@ class GamepadMacroApp:
     def _on_toggle_keep_awake(self):
         self._keep_awake_flag = bool(self.keep_awake_var.get())
         set_system_keep_awake(self._keep_awake_flag)
+
+    def _passthrough_worker(self):
+        """待機中・一時停止中・記録中に物理パッドの入力を仮想パッドへリアルタイム中継する。"""
+        last_sent = None
+        neutral = (0, 0, 0, 0, 0, 0, 0)
+        while not self._closing_event.is_set():
+            # マクロ再生実行中（一時停止でない）やPnP切替中は干渉しない
+            if (
+                not self._passthrough_enabled
+                or (self.is_playing and not self.is_paused)
+                or self._device_swap_event.is_set()
+            ):
+                if last_sent is not None and not self.is_playing:
+                    self._release_all_virtual_buttons()
+                last_sent = None
+                self._closing_event.wait(0.03)
+                continue
+
+            vslot = self._get_virtual_xinput_slot()
+            if vslot is None and HAS_VGAMEPAD and not self._device_swap_event.is_set():
+                self._connect_virtual_gamepad()
+                vslot = self._get_virtual_xinput_slot()
+
+            port = self._passthrough_port
+            mode = self._passthrough_mode
+            raw = None
+
+            if mode != "DirectInput":
+                target_slot = port
+                if vslot is not None and port == vslot:
+                    target_slot = None
+                    for s in range(4):
+                        if s != vslot and get_xinput_raw_gamepad(s) is not None:
+                            target_slot = s
+                            break
+                if target_slot is not None:
+                    raw = get_xinput_raw_gamepad(target_slot)
+
+            if raw is None and mode != "XInput" and not (vslot is not None and port == vslot):
+                di = get_directinput_state_full(port)
+                if di is not None:
+                    pressed, ls, rs = di
+                    w_btns = 0
+                    lt = 0
+                    rt = 0
+                    for b in pressed:
+                        mapped = DINPUT_TO_XBOX.get(b, b)
+                        if mapped == "LT":
+                            lt = 255
+                        elif mapped == "RT":
+                            rt = 255
+                        elif mapped in BUTTON_MASKS:
+                            w_btns |= BUTTON_MASKS[mapped]
+                    raw = (
+                        w_btns,
+                        lt,
+                        rt,
+                        int(round(ls[0] * 32767)),
+                        int(round(ls[1] * 32767)),
+                        int(round(rs[0] * 32767)),
+                        int(round(rs[1] * 32767)),
+                    )
+
+            if raw is None:
+                if last_sent not in (None, neutral):
+                    self._release_all_virtual_buttons()
+                    last_sent = neutral
+                self._closing_event.wait(0.05)
+                continue
+
+            if raw != last_sent:
+                with self._vgamepad_lock:
+                    pad = self.gamepad_out
+                    if pad is not None:
+                        try:
+                            rep = pad.report
+                            rep.wButtons = raw[0]
+                            rep.bLeftTrigger = raw[1]
+                            rep.bRightTrigger = raw[2]
+                            rep.sThumbLX = raw[3]
+                            rep.sThumbLY = raw[4]
+                            rep.sThumbRX = raw[5]
+                            rep.sThumbRY = raw[6]
+                            pad.update()
+                            last_sent = raw
+                        except Exception:
+                            pass
+
+            time.sleep(0.004)
 
     def _keepalive_worker(self):
         """起動中、定期的に XInput パッドへ微小信号を送って自動電源オフを防ぐ。"""
