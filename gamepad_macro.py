@@ -11,6 +11,7 @@ import atexit
 import ctypes
 from ctypes import wintypes
 import json
+import math
 import os
 import queue
 import random
@@ -20,6 +21,7 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+import tkinter.font as tkfont
 import winreg
 
 from i18n import LANG_CODE_TO_LABEL, LANG_LABEL_TO_CODE, LANGUAGES, tr
@@ -286,6 +288,26 @@ def set_dark_titlebar(window, dark):
         pass
 
 
+def get_virtual_screen_bounds(fallback_widget=None):
+    """マルチモニター環境を含む仮想スクリーン全体の領域 (x, y, width, height) を返す。"""
+    try:
+        u32 = ctypes.windll.user32
+        vx = int(u32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(u32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        vw = int(u32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        vh = int(u32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+        if vw > 0 and vh > 0:
+            return vx, vy, vw, vh
+    except Exception:
+        pass
+    if fallback_widget is not None:
+        try:
+            return 0, 0, int(fallback_widget.winfo_screenwidth()), int(fallback_widget.winfo_screenheight())
+        except Exception:
+            pass
+    return 0, 0, 1920, 1080
+
+
 def format_duration(seconds):
     """秒数を読みやすい形式 (例: 28.50s / 4m 45s / 1h 02m 10s) に整形する。"""
     seconds = max(0.0, float(seconds))
@@ -481,7 +503,7 @@ def parse_macro_text(text):
                 raise ValueError(f"Line {line_num}: Invalid WAIT format -> {raw_line}")
             try:
                 sec = float(parts[1])
-                if sec < 0:
+                if sec < 0 or not math.isfinite(sec):
                     raise ValueError
             except ValueError:
                 raise ValueError(f"Line {line_num}: Invalid WAIT seconds -> {parts[1]}")
@@ -838,6 +860,10 @@ def restart_pnp_device(instance_id):
 
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "window_state.json")
+FONT_SIZE_MIN = 8
+FONT_SIZE_MAX = 18
+FONT_SIZE_DEFAULT = 9
+LAYOUT_VERSION = 2
 
 
 class GamepadMacroApp:
@@ -846,23 +872,47 @@ class GamepadMacroApp:
         self.is_admin_user = is_admin()
         self.lang = "ja"
         self.dark_mode_var = tk.BooleanVar(value=False)
+        self.font_size = FONT_SIZE_DEFAULT
+        self.editor_visible = True
+        self.is_mini_mode = False
+        self.mini_win = None
+        self._mini_pos = None
+        self._mini_drag_offset = (0, 0)
+        self._was_zoomed_before_mini = False
+        self._saved_wide_width = 1260
+        self._editor_extra_width = 560
+        self._loaded_geom = (False, None)
+        self._loaded_zoomed = False
+        try:
+            self._ui_font_family = tkfont.nametofont("TkDefaultFont").actual("family") or "Meiryo UI"
+        except Exception:
+            self._ui_font_family = "Meiryo UI"
 
-        self.root.geometry("760x710")
-        self.root.minsize(680, 600)
+        self.root.geometry("1260x510")
+        self.root.minsize(640, 460)
 
         self.is_recording = False
         self.is_playing = False
         self.is_paused = False
         self._is_restoring = False
+        self._in_countdown = False
+        self._drain_after_id = None
+        self._poll_after_id = None
+        self._loop_lock = threading.Lock()
+        self._live_loop_enabled = False
+        self._live_loop_remaining = 0
+        self._live_completed_loops = 0
+        self._updating_loop_var = False
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
         self._closing_event = threading.Event()
+        self._closed_normally = False  # _on_close で復帰済みなら atexit 側の二重復帰を省く
         self._device_swap_event = threading.Event()
         self._play_progress = None
         self._highlight_lock = threading.Lock()
         self._pending_highlight = None
         self.current_file = os.path.join(os.getcwd(), "macro_record.txt")
-        self._last_normal_geometry = "760x710"
+        self._last_normal_geometry = "1260x510"
         self._saved_content = MACRO_HEADER + "\n"
 
         self.gamepad_out = None
@@ -896,6 +946,7 @@ class GamepadMacroApp:
         self._load_window_state()
         self._apply_language()
         self._apply_theme()
+        self._apply_font_size(initial=True)
         self._sync_hotkey_config()
         self._update_duration_label()
         self._update_window_title()
@@ -912,7 +963,7 @@ class GamepadMacroApp:
         threading.Thread(target=self._check_disabled_pads_on_startup, daemon=True).start()
 
         # 異常終了時も含め、無効化した物理パッドを必ず元に戻す
-        atexit.register(self._restore_physical_1p)
+        atexit.register(self._atexit_restore)
         atexit.register(lambda: set_system_keep_awake(False))
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -1015,11 +1066,528 @@ class GamepadMacroApp:
             "current_line",
             background=hl_bg,
             foreground=hl_fg,
-            font=("Consolas", 10, "bold"),
+            font=("Consolas", self.font_size + 1, "bold"),
         )
         if not self.is_playing and not self.is_recording:
             self.state_label.config(foreground=muted)
         set_dark_titlebar(self.root, dark)
+        self._sync_mini_ui()
+
+    def _min_editor_width(self, sz=None):
+        s = self.font_size if sz is None else sz
+        return max(420, int(s * 44))
+
+    def _measure_left_pane(self):
+        """file_label の折り返し幅を調整しつつ左ペインの必要サイズ (width, height) を計測する。"""
+        self.file_label.config(wraplength=360)
+        self.root.update_idletasks()
+        req_w = self.left_pane.winfo_reqwidth()
+        self.file_label.config(wraplength=max(360, req_w - 36))
+        self.root.update_idletasks()
+        return self.left_pane.winfo_reqwidth(), self.left_pane.winfo_reqheight()
+
+    def _update_layout_bounds(self):
+        """現在の表示モード・言語・フォントサイズに合わせて minsize とウィンドウサイズを更新する。"""
+        if not hasattr(self, "left_pane"):
+            return
+        left_w, left_h = self._measure_left_pane()
+        min_w = left_w + self._min_editor_width() if self.editor_visible else left_w
+        min_h = left_h
+        self.root.minsize(min_w, min_h)
+        if self.root.state() == "normal":
+            cur_w = self.root.winfo_width()
+            cur_h = self.root.winfo_height()
+            if not self.editor_visible:
+                if cur_w != left_w or cur_h < min_h:
+                    self.root.geometry(f"{left_w}x{max(cur_h, min_h)}")
+            elif cur_w < min_w or cur_h < min_h:
+                self.root.geometry(f"{max(cur_w, min_w)}x{max(cur_h, min_h)}")
+
+    def adjust_font_size(self, delta):
+        """GUIとボタンのフォントサイズを delta だけ増減する。"""
+        new_sz = max(FONT_SIZE_MIN, min(FONT_SIZE_MAX, self.font_size + delta))
+        if new_sz != self.font_size or self.font_size_var.get() != str(new_sz):
+            self.font_size_var.set(str(new_sz))
+            self._apply_font_size(new_size=new_sz)
+
+    def _on_font_spin_changed(self, _event=None):
+        raw = self.font_size_var.get().strip()
+        try:
+            val = int(raw)
+        except ValueError:
+            self.font_size_var.set(str(self.font_size))
+            return
+        val = max(FONT_SIZE_MIN, min(FONT_SIZE_MAX, val))
+        if str(val) != raw:
+            self.font_size_var.set(str(val))
+        if val != self.font_size:
+            self._apply_font_size(new_size=val)
+
+    def _apply_font_size(self, new_size=None, initial=False):
+        """GUI全体（ラベル・ボタン・入力欄・エディタ）のフォントサイズを一括反映する。"""
+        old_sz = self.font_size
+        old_left_w, old_left_h = (0, 0)
+        cur_w, cur_h = (0, 0)
+        is_normal = (not initial) and (self.root.state() == "normal")
+        if is_normal:
+            old_left_w, old_left_h = self._measure_left_pane()
+            cur_w = self.root.winfo_width()
+            cur_h = self.root.winfo_height()
+
+        if new_size is not None:
+            self.font_size = max(FONT_SIZE_MIN, min(FONT_SIZE_MAX, int(new_size)))
+        sz = self.font_size
+        self.font_size_var.set(str(sz))
+
+        fam = self._ui_font_family
+        ui_font = (fam, sz)
+        ui_bold = (fam, sz, "bold")
+        btn_bold = ("Meiryo", sz, "bold")
+        mono_font = ("Consolas", sz + 1)
+        mono_bold = ("Consolas", sz + 1, "bold")
+
+        for named in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
+            try:
+                tkfont.nametofont(named).configure(size=sz)
+            except Exception:
+                pass
+
+        self.style.configure(".", font=ui_font)
+        self.style.configure("TLabel", font=ui_font)
+        self.style.configure("Muted.TLabel", font=ui_font)
+        self.style.configure("TLabelframe.Label", font=ui_bold)
+        self.style.configure("TCheckbutton", font=ui_font)
+        self.style.configure("TButton", font=ui_font, padding=(6, 3))
+        self.style.configure("TCombobox", font=ui_font)
+        self.style.configure("TSpinbox", font=ui_font)
+        self.root.option_add("*TCombobox*Listbox.font", ui_font)
+
+        self.conn_label.config(font=btn_bold)
+        for btn in self._action_tk_buttons:
+            btn.config(font=btn_bold)
+        for combo in self._all_comboboxes:
+            combo.config(font=ui_font)
+        for spin in self._all_spinboxes:
+            spin.config(font=ui_font)
+
+        self.text_area.config(font=mono_font)
+        self.text_area.tag_configure("current_line", font=mono_bold)
+        self._sync_mini_ui()
+
+        # 右ペインの表示状態を反映
+        if self.editor_visible:
+            self.left_pane.pack_configure(fill="y", expand=False)
+            if not self.editor_frame.winfo_ismapped() and self.editor_frame.winfo_manager() != "pack":
+                self.editor_frame.pack(side="left", fill="both", expand=True, padx=(0, 10), pady=(6, 10))
+            self.btn_toggle_editor.config(text=self._t("btn_hide_editor"))
+        else:
+            if self.editor_frame.winfo_manager() == "pack":
+                self.editor_frame.pack_forget()
+            self.left_pane.pack_configure(fill="both", expand=True)
+            self.btn_toggle_editor.config(text=self._t("btn_show_editor"))
+
+        left_w, left_h = self._measure_left_pane()
+        min_ed_w = self._min_editor_width(sz)
+        min_w = left_w + min_ed_w if self.editor_visible else left_w
+        min_h = left_h
+        self.root.minsize(min_w, min_h)
+
+        if initial:
+            is_v2, geom = self._loaded_geom
+            pos_suffix = ""
+            parsed_w, parsed_h = (0, 0)
+            if isinstance(geom, str) and geom:
+                m = re.match(r"^(\d+)x(\d+)([+-]\d+[+-]\d+)?$", geom.strip())
+                if m:
+                    parsed_w = int(m.group(1))
+                    parsed_h = int(m.group(2))
+                    pos_suffix = m.group(3) or ""
+            if is_v2 and parsed_w > 0 and parsed_h > 0:
+                target_w = max(parsed_w, min_w) if self.editor_visible else left_w
+                target_h = max(parsed_h, min_h)
+            else:
+                default_ed_w = max(min_ed_w, self._editor_extra_width)
+                target_w = left_w + default_ed_w if self.editor_visible else left_w
+                target_h = max(min_h, left_h + 12)
+            screen_w = self.root.winfo_screenwidth()
+            if screen_w > min_w + 40:
+                target_w = min(target_w, screen_w - 20)
+            final_geom = f"{target_w}x{target_h}{pos_suffix}"
+            try:
+                self.root.geometry(final_geom)
+                self._last_normal_geometry = final_geom
+            except Exception:
+                pass
+            if self.editor_visible:
+                self._saved_wide_width = max(target_w, min_w)
+            if self._loaded_zoomed:
+                try:
+                    self.root.state("zoomed")
+                except Exception:
+                    pass
+        elif is_normal:
+            extra_h = max(0, cur_h - old_left_h) if old_left_h > 0 else 0
+            target_h = min_h + extra_h
+            screen_h = self.root.winfo_screenheight()
+            if screen_h > min_h + 80:
+                target_h = min(target_h, screen_h - 60)
+            if self.editor_visible:
+                old_ed_w = max(self._min_editor_width(old_sz), cur_w - old_left_w)
+                target_w = max(min_w, left_w + old_ed_w)
+                screen_w = self.root.winfo_screenwidth()
+                if screen_w > min_w + 40:
+                    target_w = min(target_w, screen_w - 20)
+                self._saved_wide_width = target_w
+                self._editor_extra_width = max(min_ed_w, target_w - left_w)
+            else:
+                target_w = left_w
+            self.root.geometry(f"{target_w}x{target_h}")
+
+    def _dialog_parent(self):
+        if self.is_mini_mode and self.mini_win is not None and self.mini_win.winfo_exists():
+            return self.mini_win
+        return self.root
+
+    def _format_mini_loop_remaining(self):
+        if self.is_playing:
+            with self._loop_lock:
+                live_en = self._live_loop_enabled
+                live_rem = self._live_loop_remaining
+            if live_en:
+                rem_str = "∞" if live_rem == 0 else str(live_rem)
+            else:
+                rem_str = "1"
+            return self._t("mini_loop_rem", rem=rem_str)
+
+        if self.loop_var.get():
+            raw = self.loop_count_var.get().strip()
+            try:
+                cnt = int(raw)
+            except ValueError:
+                cnt = -1
+            if cnt == 0:
+                rem_str = "∞"
+            elif cnt > 0:
+                rem_str = str(cnt)
+            else:
+                rem_str = "-"
+        else:
+            rem_str = "0"
+        return self._t("mini_loop_rem", rem=rem_str)
+
+    def _update_mini_loop_label(self):
+        if self.mini_win is not None and self.mini_win.winfo_exists():
+            self.mini_loop_label.config(text=self._format_mini_loop_remaining())
+
+    def _sync_mini_buttons(self):
+        if self.mini_win is None or not self.mini_win.winfo_exists():
+            return
+        running = bool(self.is_playing or self.is_recording)
+        self.mini_btn_play.config(
+            text=self._t("mini_btn_play"),
+            state="disabled" if running else "normal",
+            bg="#1e5e30" if running else "#28a745",
+        )
+        if running and self.is_paused:
+            self.mini_btn_pause.config(
+                text=self._t("btn_resume"),
+                state="normal",
+                bg="#17a2b8",
+                activebackground="#138496",
+            )
+        else:
+            self.mini_btn_pause.config(
+                text=self._t("btn_pause"),
+                state="normal" if running else "disabled",
+                bg="#d97706" if running else "#6e4e1e",
+                activebackground="#b45309",
+            )
+        self.mini_btn_stop.config(
+            text=self._t("mini_btn_stop"),
+            state="normal" if running else "disabled",
+            bg="#d9534f" if running else "#5a6268",
+            activebackground="#c9302c",
+        )
+        adj_state = "disabled" if self.is_recording else "normal"
+        for btn in self._mini_adj_buttons:
+            btn.config(state=adj_state)
+        self.mini_btn_exit.config(text=self._t("mini_btn_exit"))
+
+    def _sync_mini_ui(self):
+        if self.mini_win is None or not self.mini_win.winfo_exists():
+            return
+        dark = bool(self.dark_mode_var.get())
+        if dark:
+            border = "#52525b"
+            panel = "#252526"
+            fg = "#e6e6e6"
+            muted = "#9ca3af"
+            exit_bg = "#3a3a40"
+            exit_active = "#4e4e56"
+        else:
+            border = "#9ca3af"
+            panel = "#f3f4f6"
+            fg = "#111111"
+            muted = "#6b7280"
+            exit_bg = "#dcdce0"
+            exit_active = "#c8c8ce"
+
+        sz = self.font_size
+        btn_font = ("Meiryo", sz, "bold")
+        lbl_font = (self._ui_font_family, sz, "bold")
+        sub_font = (self._ui_font_family, sz)
+
+        self.mini_outer.config(bg=border)
+        self.mini_inner.config(bg=panel)
+        self.mini_grip.config(bg=panel, fg=muted, font=btn_font)
+        self.mini_loop_label.config(bg=panel, fg=fg, font=lbl_font)
+        self.mini_btn_play.config(font=btn_font)
+        self.mini_btn_pause.config(font=btn_font)
+        self.mini_btn_stop.config(font=btn_font)
+        for btn in self._mini_adj_buttons:
+            btn.config(
+                bg=exit_bg,
+                fg=fg,
+                activebackground=exit_active,
+                activeforeground=fg,
+                disabledforeground=muted,
+                font=sub_font,
+            )
+        self.mini_btn_exit.config(
+            bg=exit_bg,
+            fg=fg,
+            activebackground=exit_active,
+            activeforeground=fg,
+            font=sub_font,
+        )
+        self._sync_mini_buttons()
+        self._update_mini_loop_label()
+
+    def _on_mini_drag_start(self, event):
+        if self.mini_win is None:
+            return
+        self._mini_drag_offset = (
+            event.x_root - self.mini_win.winfo_x(),
+            event.y_root - self.mini_win.winfo_y(),
+        )
+
+    def _on_mini_drag_motion(self, event):
+        if self.mini_win is None:
+            return
+        dx, dy = self._mini_drag_offset
+        nx = event.x_root - dx
+        ny = event.y_root - dy
+        vx, vy, vw, vh = get_virtual_screen_bounds(self.root)
+        mw = max(60, self.mini_win.winfo_width())
+        mh = max(24, self.mini_win.winfo_height())
+        nx = max(vx - mw + 48, min(nx, vx + vw - 48))
+        ny = max(vy, min(ny, vy + vh - mh))
+        self._mini_pos = (nx, ny)
+        self.mini_win.geometry(f"+{nx}+{ny}")
+
+    def enter_mini_mode(self):
+        """最前面・タイトルバーなしのフロート表示ミニモードへ切り替える。"""
+        if self.is_mini_mode:
+            return
+
+        cur_state = self.root.state()
+        self._was_zoomed_before_mini = cur_state == "zoomed"
+        if cur_state == "normal":
+            self._last_normal_geometry = self.root.geometry()
+            if self.editor_visible:
+                left_w, _ = self._measure_left_pane()
+                cur_w = self.root.winfo_width()
+                if cur_w >= left_w + 100:
+                    self._saved_wide_width = cur_w
+                    self._editor_extra_width = max(self._min_editor_width(), cur_w - left_w)
+        root_x = self.root.winfo_x()
+        root_y = self.root.winfo_y()
+
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.protocol("WM_DELETE_WINDOW", self.exit_mini_mode)
+
+        self.mini_outer = tk.Frame(win, bd=0)
+        self.mini_outer.pack(fill="both", expand=True)
+        self.mini_inner = tk.Frame(self.mini_outer, bd=0, padx=6, pady=5)
+        self.mini_inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        self.mini_grip = tk.Label(self.mini_inner, text="⠿", cursor="fleur", padx=3)
+        self.mini_grip.pack(side="left", padx=(0, 3))
+
+        self.mini_btn_play = tk.Button(
+            self.mini_inner,
+            fg="white",
+            activebackground="#218838",
+            activeforeground="white",
+            disabledforeground="#cccccc",
+            relief="flat",
+            bd=0,
+            padx=9,
+            pady=3,
+            cursor="hand2",
+            command=self.start_playing,
+        )
+        self.mini_btn_play.pack(side="left", padx=(0, 4))
+
+        self.mini_btn_pause = tk.Button(
+            self.mini_inner,
+            fg="white",
+            activeforeground="white",
+            disabledforeground="#cccccc",
+            relief="flat",
+            bd=0,
+            padx=9,
+            pady=3,
+            cursor="hand2",
+            command=self.toggle_pause,
+        )
+        self.mini_btn_pause.pack(side="left", padx=(0, 4))
+
+        self.mini_btn_stop = tk.Button(
+            self.mini_inner,
+            fg="white",
+            activeforeground="white",
+            disabledforeground="#cccccc",
+            relief="flat",
+            bd=0,
+            padx=9,
+            pady=3,
+            cursor="hand2",
+            command=self.stop_all,
+        )
+        self.mini_btn_stop.pack(side="left", padx=(0, 8))
+
+        self.mini_loop_label = tk.Label(self.mini_inner, text="", cursor="fleur", padx=4)
+        self.mini_loop_label.pack(side="left", padx=(0, 4))
+
+        self._mini_adj_buttons = []
+        for idx_b, (lbl_b, delta_b) in enumerate((("-10", -10), ("-1", -1), ("+1", 1), ("+10", 10))):
+            b = tk.Button(
+                self.mini_inner,
+                text=lbl_b,
+                relief="flat",
+                bd=0,
+                padx=6,
+                pady=3,
+                cursor="hand2",
+                command=lambda d=delta_b: self.adjust_loop_count(d),
+            )
+            b.pack(side="left", padx=(0, 8 if idx_b == 3 else 2))
+            self._mini_adj_buttons.append(b)
+
+        self.mini_btn_exit = tk.Button(
+            self.mini_inner,
+            relief="flat",
+            bd=0,
+            padx=9,
+            pady=3,
+            cursor="hand2",
+            command=self.exit_mini_mode,
+        )
+        self.mini_btn_exit.pack(side="left")
+
+        for drag_widget in (self.mini_outer, self.mini_inner, self.mini_grip, self.mini_loop_label):
+            drag_widget.bind("<ButtonPress-1>", self._on_mini_drag_start)
+            drag_widget.bind("<B1-Motion>", self._on_mini_drag_motion)
+
+        self.mini_win = win
+        self.is_mini_mode = True
+        self._sync_mini_ui()
+
+        win.update_idletasks()
+        mw = win.winfo_reqwidth()
+        mh = win.winfo_reqheight()
+        if self._mini_pos is not None:
+            mx, my = self._mini_pos
+        else:
+            mx, my = max(12, root_x + 20), max(12, root_y + 20)
+        vx, vy, vw, vh = get_virtual_screen_bounds(self.root)
+        mx = max(vx, min(int(mx), max(vx, vx + vw - mw)))
+        my = max(vy, min(int(my), max(vy, vy + vh - mh)))
+        self._mini_pos = (mx, my)
+        win.geometry(f"+{mx}+{my}")
+
+        self.root.withdraw()
+        win.deiconify()
+        win.lift()
+        win.attributes("-topmost", True)
+
+    def exit_mini_mode(self):
+        """ミニモードを終了して元の通常ウィンドウ表示へ戻す。"""
+        if not self.is_mini_mode:
+            return
+        if self.mini_win is not None:
+            try:
+                if self.mini_win.winfo_exists():
+                    self._mini_pos = (self.mini_win.winfo_x(), self.mini_win.winfo_y())
+                    self.mini_win.destroy()
+            except Exception:
+                pass
+            self.mini_win = None
+        self.is_mini_mode = False
+
+        self.root.deiconify()
+        if self._was_zoomed_before_mini:
+            try:
+                self.root.state("zoomed")
+            except Exception:
+                pass
+        set_dark_titlebar(self.root, bool(self.dark_mode_var.get()))
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def toggle_editor_pane(self):
+        """右側の記録内容プレビュー・編集ペインの表示／非表示を切り替え、ウィンドウ幅を連動させる。"""
+        was_zoomed = self.root.state() == "zoomed"
+        if was_zoomed:
+            self.root.state("normal")
+            self.root.update_idletasks()
+
+        cur_w = self.root.winfo_width()
+        cur_h = self.root.winfo_height()
+        pos_x = self.root.winfo_x()
+        pos_y = self.root.winfo_y()
+        if was_zoomed:
+            m = re.match(r"^(\d+)x(\d+)([+-]\d+)([+-]\d+)$", self._last_normal_geometry or "")
+            if m:
+                cur_w, cur_h = int(m.group(1)), int(m.group(2))
+                pos_x, pos_y = int(m.group(3)), int(m.group(4))
+            else:
+                pos_x, pos_y = max(0, pos_x), max(0, pos_y)
+        left_w, left_h = self._measure_left_pane()
+        min_ed_w = self._min_editor_width()
+
+        if self.editor_visible:
+            if cur_w >= left_w + 100:
+                self._saved_wide_width = cur_w
+                self._editor_extra_width = max(min_ed_w, cur_w - left_w)
+            self.editor_visible = False
+            self.editor_frame.pack_forget()
+            self.left_pane.pack_configure(fill="both", expand=True)
+            self.btn_toggle_editor.config(text=self._t("btn_show_editor"))
+            left_w, left_h = self._measure_left_pane()
+            new_h = max(cur_h, left_h)
+            self.root.minsize(left_w, left_h)
+            self.root.geometry(f"{left_w}x{new_h}+{pos_x}+{pos_y}")
+        else:
+            self.editor_visible = True
+            self.left_pane.pack_configure(fill="y", expand=False)
+            self.editor_frame.pack(side="left", fill="both", expand=True, padx=(0, 10), pady=(6, 10))
+            self.btn_toggle_editor.config(text=self._t("btn_hide_editor"))
+            left_w, left_h = self._measure_left_pane()
+            min_wide_w = left_w + min_ed_w
+            target_w = max(min_wide_w, self._saved_wide_width, left_w + self._editor_extra_width)
+            screen_w = self.root.winfo_screenwidth()
+            if screen_w > min_wide_w + 40:
+                target_w = min(target_w, screen_w - 20)
+            new_h = max(cur_h, left_h)
+            self.root.minsize(min_wide_w, left_h)
+            self.root.geometry(f"{target_w}x{new_h}+{pos_x}+{pos_y}")
 
     def _on_language_selected(self, _event=None):
         label = self.lang_combo_var.get()
@@ -1031,7 +1599,12 @@ class GamepadMacroApp:
     def _apply_language(self):
         self._update_window_title()
         self.lbl_lang.config(text=self._t("lang_label"))
+        self.lbl_font_size.config(text=self._t("font_size_label"))
         self.chk_dark.config(text=self._t("dark_mode"))
+        self.btn_mini_mode.config(text=self._t("btn_mini_mode"))
+        self.btn_toggle_editor.config(
+            text=self._t("btn_hide_editor") if self.editor_visible else self._t("btn_show_editor")
+        )
         self.status_frame.config(text=self._t("status_frame"))
         self.lbl_port.config(text=self._t("port_label"))
         self.lbl_mode.config(text=self._t("mode_label"))
@@ -1073,6 +1646,8 @@ class GamepadMacroApp:
         elif not self.is_playing and not self.is_recording:
             self.state_label.config(text=self._t("idle"))
         self._update_duration_label()
+        self._sync_mini_ui()
+        self._update_layout_bounds()
 
     def _sync_hotkey_config(self, _event=None):
         with self._hk_lock:
@@ -1080,6 +1655,11 @@ class GamepadMacroApp:
             self._hk_play_vk = HOTKEY_VKS.get(self.hk_play_var.get(), 0)
             self._hk_rec_vk = HOTKEY_VKS.get(self.hk_rec_var.get(), 0)
             self._hk_pause_vk = HOTKEY_VKS.get(self.hk_pause_var.get(), 0)
+            # 同じキーが複数アクションに割り当てられた場合は先勝ち（再生→記録→一時停止）とし、重複側を無効化する
+            if self._hk_rec_vk and self._hk_rec_vk == self._hk_play_vk:
+                self._hk_rec_vk = 0
+            if self._hk_pause_vk and self._hk_pause_vk in (self._hk_play_vk, self._hk_rec_vk):
+                self._hk_pause_vk = 0
         state = "readonly" if self.hotkey_var.get() else "disabled"
         if not (self.is_playing or self.is_recording):
             self.hk_play_combo.config(state=state)
@@ -1143,16 +1723,19 @@ class GamepadMacroApp:
         def _prompt():
             if self._closing_event.is_set():
                 return
+            dlg_parent = self._dialog_parent()
             if self.is_admin_user:
                 if messagebox.askyesno(
                     self._t("startup_disabled_title"),
                     self._t("startup_disabled_admin"),
+                    parent=dlg_parent,
                 ):
                     self.manual_restore_physical_pad()
             else:
                 messagebox.showwarning(
                     self._t("startup_disabled_title"),
                     self._t("startup_disabled_user"),
+                    parent=dlg_parent,
                 )
 
         self._post_ui(_prompt)
@@ -1196,10 +1779,10 @@ class GamepadMacroApp:
                 pass
 
         if not self._closing_event.is_set():
-            self.root.after(20, self._drain_ui_queue)
+            self._drain_after_id = self.root.after(20, self._drain_ui_queue)
 
     def _on_window_configure(self, event):
-        if event.widget is self.root and self.root.state() == "normal":
+        if not self.is_mini_mode and event.widget is self.root and self.root.state() == "normal":
             self._last_normal_geometry = self.root.geometry()
 
     def _load_window_state(self):
@@ -1220,19 +1803,29 @@ class GamepadMacroApp:
         if isinstance(data.get("dark_mode"), bool):
             self.dark_mode_var.set(data["dark_mode"])
 
-        geom = data.get("geometry")
-        if isinstance(geom, str) and geom:
-            try:
-                self.root.geometry(geom)
-                self._last_normal_geometry = geom
-            except Exception:
-                pass
+        raw_fs = data.get("font_size")
+        if isinstance(raw_fs, int) or (isinstance(raw_fs, str) and raw_fs.isdigit()):
+            self.font_size = max(FONT_SIZE_MIN, min(FONT_SIZE_MAX, int(raw_fs)))
+            self.font_size_var.set(str(self.font_size))
 
-        if data.get("window_state") == "zoomed":
-            try:
-                self.root.state("zoomed")
-            except Exception:
-                pass
+        if isinstance(data.get("editor_visible"), bool):
+            self.editor_visible = data["editor_visible"]
+        if isinstance(data.get("wide_width"), int) and data["wide_width"] >= 700:
+            self._saved_wide_width = data["wide_width"]
+        if isinstance(data.get("editor_extra_width"), int) and data["editor_extra_width"] >= 300:
+            self._editor_extra_width = data["editor_extra_width"]
+        raw_mp = data.get("mini_pos")
+        if (
+            isinstance(raw_mp, list)
+            and len(raw_mp) == 2
+            and all(isinstance(v, int) for v in raw_mp)
+        ):
+            self._mini_pos = (raw_mp[0], raw_mp[1])
+
+        geom = data.get("geometry")
+        is_v2 = data.get("layout_version") == LAYOUT_VERSION
+        self._loaded_geom = (is_v2, geom if isinstance(geom, str) else None)
+        self._loaded_zoomed = data.get("window_state") == "zoomed"
 
         if isinstance(data.get("port"), int) and 0 <= data["port"] <= 15:
             self.port_var.set(data["port"])
@@ -1279,8 +1872,10 @@ class GamepadMacroApp:
 
         saved_file = data.get("current_file")
         if isinstance(saved_file, str) and saved_file:
-            self.current_file = saved_file
-            self.file_label.config(text=self._t("current_file", path=self.current_file))
+            saved_dir = os.path.dirname(saved_file) or "."
+            if os.path.isfile(saved_file) or os.path.isdir(saved_dir):
+                self.current_file = saved_file
+                self.file_label.config(text=self._t("current_file", path=self.current_file))
             if os.path.isfile(saved_file):
                 try:
                     with open(saved_file, "r", encoding="utf-8") as f:
@@ -1294,12 +1889,28 @@ class GamepadMacroApp:
     def _save_window_state(self):
         """現在のウィンドウ位置・サイズ・各種設定を JSON に保存する。"""
         try:
-            win_state = self.root.state()
-            if win_state == "normal":
-                self._last_normal_geometry = self.root.geometry()
+            if self.is_mini_mode and self.mini_win is not None and self.mini_win.winfo_exists():
+                self._mini_pos = (self.mini_win.winfo_x(), self.mini_win.winfo_y())
+                win_state = "zoomed" if self._was_zoomed_before_mini else "normal"
+            else:
+                win_state = self.root.state()
+                if win_state == "normal":
+                    self._last_normal_geometry = self.root.geometry()
+                    if self.editor_visible:
+                        left_w, _ = self._measure_left_pane()
+                        cur_w = self.root.winfo_width()
+                        if cur_w >= left_w + 100:
+                            self._saved_wide_width = cur_w
+                            self._editor_extra_width = max(self._min_editor_width(), cur_w - left_w)
             data = {
+                "layout_version": LAYOUT_VERSION,
                 "lang": self.lang,
                 "dark_mode": bool(self.dark_mode_var.get()),
+                "font_size": int(self.font_size),
+                "editor_visible": bool(self.editor_visible),
+                "wide_width": int(self._saved_wide_width),
+                "editor_extra_width": int(self._editor_extra_width),
+                "mini_pos": list(self._mini_pos) if self._mini_pos is not None else None,
                 "geometry": self._last_normal_geometry,
                 "window_state": "zoomed" if win_state == "zoomed" else "normal",
                 "port": int(self.port_var.get()),
@@ -1449,9 +2060,16 @@ class GamepadMacroApp:
     def _build_ui(self):
         pad = {"padx": 10, "pady": 4}
 
-        # ヘッダーバー（言語・ダークモード切替）
-        header_bar = ttk.Frame(self.root)
-        header_bar.pack(fill="x", padx=10, pady=(6, 0))
+        # 左右2カラムのメイン領域（左: 操作パネル / 右: 記録内容プレビュー・直接編集）
+        self.main_body = ttk.Frame(self.root)
+        self.main_body.pack(fill="both", expand=True)
+
+        self.left_pane = ttk.Frame(self.main_body)
+        self.left_pane.pack(side="left", fill="y", expand=False)
+
+        # ヘッダーバー（言語・文字サイズ・ダークモード・右側編集欄の表示切替）
+        header_bar = ttk.Frame(self.left_pane)
+        header_bar.pack(fill="x", padx=10, pady=(6, 2))
 
         self.lbl_lang = ttk.Label(header_bar, text="言語:")
         self.lbl_lang.pack(side="left")
@@ -1460,11 +2078,54 @@ class GamepadMacroApp:
             header_bar,
             textvariable=self.lang_combo_var,
             values=[label for _, label in LANGUAGES],
-            width=12,
+            width=10,
             state="readonly",
         )
-        self.lang_combo.pack(side="left", padx=(4, 12))
+        self.lang_combo.pack(side="left", padx=(4, 10))
         self.lang_combo.bind("<<ComboboxSelected>>", self._on_language_selected)
+
+        self.lbl_font_size = ttk.Label(header_bar, text="文字サイズ:")
+        self.lbl_font_size.pack(side="left")
+        self.btn_font_minus = ttk.Button(
+            header_bar,
+            text="-",
+            width=2,
+            command=lambda: self.adjust_font_size(-1),
+        )
+        self.btn_font_minus.pack(side="left", padx=(3, 1))
+        self.font_size_var = tk.StringVar(value=str(self.font_size))
+        self.font_size_spin = ttk.Spinbox(
+            header_bar,
+            from_=FONT_SIZE_MIN,
+            to=FONT_SIZE_MAX,
+            textvariable=self.font_size_var,
+            width=3,
+            command=self._on_font_spin_changed,
+        )
+        self.font_size_spin.pack(side="left", padx=(0, 1))
+        self.font_size_spin.bind("<Return>", self._on_font_spin_changed)
+        self.font_size_spin.bind("<FocusOut>", self._on_font_spin_changed)
+        self.btn_font_plus = ttk.Button(
+            header_bar,
+            text="+",
+            width=2,
+            command=lambda: self.adjust_font_size(1),
+        )
+        self.btn_font_plus.pack(side="left", padx=(0, 8))
+
+        self.btn_toggle_editor = ttk.Button(
+            header_bar,
+            text="編集欄を隠す ◀",
+            command=self.toggle_editor_pane,
+        )
+        self.btn_toggle_editor.pack(side="right", padx=(6, 0))
+
+        self.btn_mini_mode = ttk.Button(
+            header_bar,
+            text="📌 ミニモード",
+            command=self.enter_mini_mode,
+        )
+        self.btn_mini_mode.pack(side="right", padx=(6, 0))
 
         self.chk_dark = ttk.Checkbutton(
             header_bar,
@@ -1475,7 +2136,7 @@ class GamepadMacroApp:
         self.chk_dark.pack(side="right")
 
         # ステータスバー（上部）
-        self.status_frame = ttk.LabelFrame(self.root, text="コントローラー状態", padding=6)
+        self.status_frame = ttk.LabelFrame(self.left_pane, text="コントローラー状態", padding=6)
         self.status_frame.pack(fill="x", **pad)
 
         top_row = ttk.Frame(self.status_frame)
@@ -1485,23 +2146,23 @@ class GamepadMacroApp:
         self.lbl_port.pack(side="left")
         self.port_var = tk.IntVar(value=0)
         self.port_var.trace_add("write", lambda *_: self._sync_passthrough_config())
-        port_combo = ttk.Combobox(
+        self.port_combo = ttk.Combobox(
             top_row, textvariable=self.port_var, values=list(range(16)), width=4, state="readonly"
         )
-        port_combo.pack(side="left", padx=(4, 10))
+        self.port_combo.pack(side="left", padx=(4, 10))
 
         self.lbl_mode = ttk.Label(top_row, text="方式:")
         self.lbl_mode.pack(side="left")
         self.mode_var = tk.StringVar(value="AUTO")
         self.mode_var.trace_add("write", lambda *_: self._sync_passthrough_config())
-        mode_combo = ttk.Combobox(
+        self.mode_combo = ttk.Combobox(
             top_row,
             textvariable=self.mode_var,
             values=["AUTO", "XInput", "DirectInput"],
             width=11,
             state="readonly",
         )
-        mode_combo.pack(side="left", padx=(4, 12))
+        self.mode_combo.pack(side="left", padx=(4, 12))
 
         self.conn_label = ttk.Label(top_row, text="確認中...", font=("Meiryo", 9, "bold"))
         self.conn_label.pack(side="left")
@@ -1522,7 +2183,7 @@ class GamepadMacroApp:
         self.chk_keep_awake.pack(side="left")
 
         # 操作ボタンエリア
-        self.ctrl_frame = ttk.LabelFrame(self.root, text="記録・再生コントロール", padding=6)
+        self.ctrl_frame = ttk.LabelFrame(self.left_pane, text="記録・再生コントロール", padding=6)
         self.ctrl_frame.pack(fill="x", **pad)
 
         btn_row1 = ttk.Frame(self.ctrl_frame)
@@ -1590,7 +2251,7 @@ class GamepadMacroApp:
         self.lbl_loop_count = ttk.Label(btn_row1b, text="回数(0=無限):")
         self.lbl_loop_count.pack(side="left")
         self.loop_count_var = tk.StringVar(value="0")
-        self.loop_count_var.trace_add("write", lambda *_: self._update_duration_label())
+        self.loop_count_var.trace_add("write", self._on_loop_count_var_written)
         self.loop_count_spin = ttk.Spinbox(
             btn_row1b,
             from_=0,
@@ -1599,7 +2260,27 @@ class GamepadMacroApp:
             width=5,
             state="disabled",
         )
-        self.loop_count_spin.pack(side="left", padx=(3, 14))
+        self.loop_count_spin.pack(side="left", padx=(3, 3))
+        self.loop_count_spin.bind("<FocusOut>", self._on_loop_spin_focus_out)
+        self.loop_count_spin.bind("<Return>", self._on_loop_spin_focus_out)
+
+        self.btn_loop_minus = ttk.Button(
+            btn_row1b,
+            text="-10",
+            width=4,
+            state="disabled",
+            command=lambda: self.adjust_loop_count(-10),
+        )
+        self.btn_loop_minus.pack(side="left", padx=(0, 2))
+
+        self.btn_loop_plus = ttk.Button(
+            btn_row1b,
+            text="+10",
+            width=4,
+            state="disabled",
+            command=lambda: self.adjust_loop_count(10),
+        )
+        self.btn_loop_plus.pack(side="left", padx=(0, 14))
 
         self.lbl_countdown = ttk.Label(btn_row1b, text="開始待機(秒):")
         self.lbl_countdown.pack(side="left")
@@ -1625,13 +2306,16 @@ class GamepadMacroApp:
         )
         self.chk_wait_first.pack(side="left")
 
+        btn_row2_sticks = ttk.Frame(self.ctrl_frame)
+        btn_row2_sticks.pack(fill="x", pady=(4, 0))
+
         self.record_sticks_var = tk.BooleanVar(value=False)
         self.chk_record_sticks = ttk.Checkbutton(
-            btn_row2,
+            btn_row2_sticks,
             text="アナログスティックも記録する (LSTICK / RSTICK)",
             variable=self.record_sticks_var,
         )
-        self.chk_record_sticks.pack(side="right")
+        self.chk_record_sticks.pack(side="left")
 
         # オプション行2b: 仮想パッド常時中継（FF14等で1P入替不要）
         btn_row2b = ttk.Frame(self.ctrl_frame)
@@ -1744,9 +2428,9 @@ class GamepadMacroApp:
         self.hk_pause_combo.pack(side="left", padx=(4, 0))
         self.hk_pause_combo.bind("<<ComboboxSelected>>", self._sync_hotkey_config)
 
-        # ファイル操作エリア
-        self.file_frame = ttk.LabelFrame(self.root, text="マクロファイル操作（メモ帳などで編集可能）", padding=6)
-        self.file_frame.pack(fill="x", **pad)
+        # ファイル操作エリア（左カラム下部）
+        self.file_frame = ttk.LabelFrame(self.left_pane, text="マクロファイル操作（メモ帳などで編集可能）", padding=6)
+        self.file_frame.pack(fill="x", padx=10, pady=(4, 10))
 
         file_row = ttk.Frame(self.file_frame)
         file_row.pack(fill="x")
@@ -1763,12 +2447,12 @@ class GamepadMacroApp:
         self.file_label = ttk.Label(self.file_frame, text=f"現在のファイル: {self.current_file}", style="Muted.TLabel")
         self.file_label.pack(anchor="w", pady=(4, 0))
 
-        # テキストエディタエリア
-        self.editor_frame = ttk.LabelFrame(self.root, text="記録内容プレビュー / 直接編集", padding=6)
-        self.editor_frame.pack(fill="both", expand=True, **pad)
+        # テキストエディタエリア（右カラム）
+        self.editor_frame = ttk.LabelFrame(self.main_body, text="記録内容プレビュー / 直接編集", padding=6)
+        self.editor_frame.pack(side="left", fill="both", expand=True, padx=(0, 10), pady=(6, 10))
 
         editor_top = ttk.Frame(self.editor_frame)
-        editor_top.pack(fill="x", pady=(0, 4))
+        editor_top.pack(fill="x", pady=(0, 2))
 
         self.auto_scroll_var = tk.BooleanVar(value=True)
         self.chk_auto_scroll = ttk.Checkbutton(
@@ -1777,9 +2461,6 @@ class GamepadMacroApp:
             variable=self.auto_scroll_var,
         )
         self.chk_auto_scroll.pack(side="left")
-
-        self.duration_label = ttk.Label(editor_top, text="", style="Muted.TLabel")
-        self.duration_label.pack(side="left", padx=(12, 0))
 
         self.btn_wait_plus = ttk.Button(
             editor_top,
@@ -1800,6 +2481,12 @@ class GamepadMacroApp:
         self.lbl_bulk_wait = ttk.Label(editor_top, text="全WAIT一括調整:")
         self.lbl_bulk_wait.pack(side="right")
 
+        editor_top2 = ttk.Frame(self.editor_frame)
+        editor_top2.pack(fill="x", pady=(0, 4))
+
+        self.duration_label = ttk.Label(editor_top2, text="", style="Muted.TLabel")
+        self.duration_label.pack(side="left")
+
         text_container = ttk.Frame(self.editor_frame)
         text_container.pack(fill="both", expand=True)
 
@@ -1809,6 +2496,7 @@ class GamepadMacroApp:
         self.text_area = tk.Text(
             text_container,
             font=("Consolas", 10),
+            width=36,
             undo=True,
             yscrollcommand=text_scroll.set,
         )
@@ -1827,6 +2515,27 @@ class GamepadMacroApp:
         self._saved_content = self.text_area.get("1.0", "end-1c")
         self.text_area.bind("<KeyRelease>", self._on_editor_changed)
 
+        self._action_tk_buttons = [
+            self.btn_record,
+            self.btn_play,
+            self.btn_pause,
+            self.btn_stop,
+        ]
+        self._all_comboboxes = [
+            self.lang_combo,
+            self.port_combo,
+            self.mode_combo,
+            self.hk_play_combo,
+            self.hk_rec_combo,
+            self.hk_pause_combo,
+        ]
+        self._all_spinboxes = [
+            self.font_size_spin,
+            self.loop_count_spin,
+            self.countdown_spin,
+            self.jitter_ms_spin,
+        ]
+
     def _on_editor_changed(self, _event=None):
         self._update_duration_label()
         self._update_window_title()
@@ -1837,13 +2546,15 @@ class GamepadMacroApp:
             return
         raw_text = self.text_area.get("1.0", "end-1c")
         total_wait = 0.0
-        pattern = re.compile(r"^\s*WAIT\s+(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+        pattern = re.compile(r"^\s*WAIT\s+(\S+)", re.IGNORECASE)
         for line in raw_text.splitlines():
             clean = line.split("#", 1)[0]
             m = pattern.match(clean)
             if m:
                 try:
-                    total_wait += float(m.group(1))
+                    _val = float(m.group(1))
+                    if math.isfinite(_val) and _val >= 0:
+                        total_wait += _val
                 except ValueError:
                     pass
 
@@ -1861,12 +2572,17 @@ class GamepadMacroApp:
         else:
             text = self._t("duration_single", sec=sec_str)
         self.duration_label.config(text=text)
+        self._update_mini_loop_label()
 
     def _confirm_save_if_dirty(self):
         """未保存の変更がある場合に確認ダイアログを出す。続行可能なら True、キャンセルなら False。"""
         if not self._is_dirty():
             return True
-        ans = messagebox.askyesnocancel(self._t("unsaved_title"), self._t("unsaved_msg"))
+        ans = messagebox.askyesnocancel(
+            self._t("unsaved_title"),
+            self._t("unsaved_msg"),
+            parent=self._dialog_parent(),
+        )
         if ans is None:
             return False
         if ans is True:
@@ -1893,7 +2609,7 @@ class GamepadMacroApp:
             except Exception:
                 pass
         if not self._closing_event.is_set():
-            self.root.after(150, self._poll_controller_status)
+            self._poll_after_id = self.root.after(150, self._poll_controller_status)
 
     def _update_buttons_state(self, running):
         if running:
@@ -1901,9 +2617,17 @@ class GamepadMacroApp:
             self.btn_play.config(state="disabled")
             self.btn_pause.config(state="normal", text=self._t("btn_pause"), bg="#d97706")
             self.btn_stop.config(state="normal")
-            self.loop_count_spin.config(state="disabled")
+            self.chk_loop.config(state="disabled" if self.is_recording else "normal")
+            self._on_toggle_loop(from_ui=False)
             self.countdown_spin.config(state="disabled")
+            self.chk_jitter.config(state="disabled")
             self.jitter_ms_spin.config(state="disabled")
+            self.chk_wait_first.config(state="disabled")
+            self.chk_record_sticks.config(state="disabled")
+            self.chk_passthrough.config(state="disabled")
+            self.chk_auto_swap.config(state="disabled")
+            self.btn_restore_pad.config(state="disabled")
+            self.btn_open.config(state="disabled")
             self.btn_wait_minus.config(state="disabled")
             self.btn_wait_plus.config(state="disabled")
             self.hk_play_combo.config(state="disabled")
@@ -1914,12 +2638,22 @@ class GamepadMacroApp:
             self.btn_play.config(state="normal")
             self.btn_pause.config(state="disabled", text=self._t("btn_pause"), bg="#d97706")
             self.btn_stop.config(state="disabled")
+            self.chk_loop.config(state="normal")
             self.countdown_spin.config(state="normal")
-            self._on_toggle_loop()
+            self.chk_jitter.config(state="normal")
+            self.chk_wait_first.config(state="normal")
+            self.chk_record_sticks.config(state="normal")
+            self.chk_passthrough.config(state="normal")
+            self.chk_auto_swap.config(state="normal")
+            self.btn_restore_pad.config(state="normal")
+            self.btn_open.config(state="normal")
+            self._on_toggle_loop(from_ui=False)
             self._on_toggle_jitter()
             self._sync_hotkey_config()
             self.btn_wait_minus.config(state="normal")
             self.btn_wait_plus.config(state="normal")
+        self._sync_mini_buttons()
+        self._update_mini_loop_label()
 
     def _refresh_pause_status_label(self):
         """一時停止中のステータスラベルを現在の状態に合わせて更新する。"""
@@ -1972,6 +2706,7 @@ class GamepadMacroApp:
             elif self.is_playing:
                 self._restore_playing_status_label()
             self.pause_event.clear()
+        self._sync_mini_buttons()
 
     def adjust_all_waits(self, delta):
         """エディタ内のすべての WAIT 行の秒数を delta 秒だけ一括で増減する。"""
@@ -1981,7 +2716,7 @@ class GamepadMacroApp:
         lines = raw_text.splitlines()
         changed = False
         new_lines = []
-        pattern = re.compile(r"^(\s*WAIT\s+)(\d+(?:\.\d+)?)(.*)$", re.IGNORECASE)
+        pattern = re.compile(r"^(\s*WAIT\s+)([^\s#]+)(.*)$", re.IGNORECASE)
 
         for line in lines:
             m = pattern.match(line)
@@ -1989,6 +2724,8 @@ class GamepadMacroApp:
                 prefix, num_str, suffix = m.groups()
                 try:
                     val = float(num_str)
+                    if not math.isfinite(val):
+                        raise ValueError
                     new_val = max(0.0, round(val + delta, 3))
                     new_lines.append(f"{prefix}{new_val:.3f}{suffix}")
                     changed = True
@@ -2010,7 +2747,7 @@ class GamepadMacroApp:
         self._update_window_title()
 
     def start_recording(self):
-        if self.is_recording or self.is_playing or self._is_restoring:
+        if self.is_recording or self.is_playing or self._is_restoring or self.is_mini_mode:
             return
         if not self._confirm_save_if_dirty():
             return
@@ -2022,6 +2759,7 @@ class GamepadMacroApp:
             messagebox.showwarning(
                 self._t("warn_disconnected_title"),
                 self._t("warn_disconnected_msg", idx=idx, mode=mode),
+                parent=self._dialog_parent(),
             )
             return
 
@@ -2172,11 +2910,130 @@ class GamepadMacroApp:
         if self.auto_scroll_var.get():
             self.text_area.see(tk.END)
 
-    def _on_toggle_loop(self):
-        if self.loop_var.get():
-            self.loop_count_spin.config(state="normal")
-        else:
-            self.loop_count_spin.config(state="disabled")
+    def _set_loop_count_var_silent(self, val):
+        self._updating_loop_var = True
+        try:
+            self.loop_count_var.set(str(val))
+        finally:
+            self._updating_loop_var = False
+        self._update_duration_label()
+
+    def _refresh_live_loop_status_ui(self):
+        """再生中・一時停止中にループ回数やループON/OFFが変更された際、進捗表示を即時更新する。"""
+        if not self.is_playing:
+            return
+        with self._loop_lock:
+            cur_enabled = self._live_loop_enabled
+            cur_rem = self._live_loop_remaining
+            cur_total = (self._live_completed_loops + cur_rem) if (cur_enabled and cur_rem > 0) else 0
+        if self._play_progress is not None:
+            line_num, loop_count, _, _ = self._play_progress
+            self._play_progress = (line_num, loop_count, cur_enabled, cur_total)
+        if not self._in_countdown:
+            if self.is_paused:
+                self._refresh_pause_status_label()
+            else:
+                self._restore_playing_status_label()
+        self._update_mini_loop_label()
+
+    def _on_loop_count_var_written(self, *_args):
+        if not self._updating_loop_var and self.is_playing and self.loop_var.get():
+            raw = self.loop_count_var.get().strip()
+            if raw.isdigit():
+                val = min(99999, int(raw))
+                with self._loop_lock:
+                    self._live_loop_enabled = True
+                    self._live_loop_remaining = val
+                self._refresh_live_loop_status_ui()
+        self._update_duration_label()
+
+    def _on_loop_spin_focus_out(self, _event=None):
+        raw = self.loop_count_var.get().strip()
+        if not raw.isdigit():
+            if self.is_playing and self.loop_var.get():
+                with self._loop_lock:
+                    rem = self._live_loop_remaining
+                self._set_loop_count_var_silent(rem)
+            else:
+                self._set_loop_count_var_silent(0)
+
+    def adjust_loop_count(self, delta):
+        """ループ回数を delta 分だけ増減する（再生中の動的変更にも対応）。"""
+        if self.is_recording:
+            return
+
+        if self.is_playing:
+            need_enable_ui = False
+            changed = False
+            with self._loop_lock:
+                if not self._live_loop_enabled:
+                    # 単発再生中にプラスされた場合、残り (1 + delta) 回のループ再生へ移行
+                    if delta > 0:
+                        self._live_loop_enabled = True
+                        new_val = min(99999, 1 + delta)
+                        self._live_loop_remaining = new_val
+                        need_enable_ui = True
+                        changed = True
+                elif self._live_loop_remaining == 0:
+                    # 無限ループ再生中にプラスされた場合、残り delta 回の回数指定ループへ移行
+                    if delta > 0:
+                        new_val = min(99999, delta)
+                        self._live_loop_remaining = new_val
+                        changed = True
+                else:
+                    # 回数指定ループ再生中: マイナス時は最低1（現在の周で終了）にクランプし、誤って0(無限)にしない
+                    cur = self._live_loop_remaining
+                    new_val = max(1, min(99999, cur + delta))
+                    self._live_loop_remaining = new_val
+                    changed = True
+
+            if need_enable_ui and not self.loop_var.get():
+                self.loop_var.set(True)
+                self._on_toggle_loop(from_ui=False)
+            if changed:
+                self._set_loop_count_var_silent(new_val)
+                self._refresh_live_loop_status_ui()
+            return
+
+        # 待機中の増減
+        if not self.loop_var.get():
+            if delta > 0:
+                self.loop_var.set(True)
+                self._set_loop_count_var_silent(min(99999, delta))
+                self._on_toggle_loop(from_ui=False)
+            return
+
+        raw = self.loop_count_var.get().strip()
+        try:
+            cur = int(raw)
+        except ValueError:
+            cur = 0
+        new_val = max(0, min(99999, cur + delta))
+        # ミニモード（ループON/OFFチェックボックス非表示）で有限回数から0以下まで減らした場合はループOFF(残り:0)へ戻す
+        if self.is_mini_mode and cur > 0 and cur + delta <= 0:
+            self.loop_var.set(False)
+            self._set_loop_count_var_silent(0)
+            self._on_toggle_loop(from_ui=False)
+            return
+        self.loop_count_var.set(str(new_val))
+
+    def _on_toggle_loop(self, from_ui=True):
+        loop_on = bool(self.loop_var.get())
+        state = "normal" if (loop_on and not self.is_recording) else "disabled"
+        self.loop_count_spin.config(state=state)
+        self.btn_loop_minus.config(state=state)
+        self.btn_loop_plus.config(state=state)
+        if from_ui and self.is_playing:
+            raw = self.loop_count_var.get().strip()
+            val = min(99999, int(raw)) if raw.isdigit() else 0
+            with self._loop_lock:
+                if loop_on:
+                    self._live_loop_enabled = True
+                    self._live_loop_remaining = val
+                else:
+                    self._live_loop_enabled = False
+                    self._live_loop_remaining = 1
+            self._refresh_live_loop_status_ui()
         self._update_duration_label()
 
     def _on_toggle_jitter(self):
@@ -2271,6 +3128,10 @@ class GamepadMacroApp:
                         if ok:
                             disabled.append(iid)
                             disabled_in_tier = True
+                            # ポート0が空いたら、この階層の残り（他パッド分など）は無効化しない
+                            self._wait_xinput_slot0(want_connected=False, timeout=0.6, abort_on_stop=True)
+                            if get_xinput_state(0) is None:
+                                break
                     if disabled_in_tier:
                         self._wait_xinput_slot0(want_connected=False, timeout=1.2, abort_on_stop=True)
 
@@ -2294,6 +3155,18 @@ class GamepadMacroApp:
                     return False, self.vgamepad_error or "仮想コントローラーの接続に失敗しました。"
 
                 self._wait_xinput_slot0(want_connected=True, timeout=1.5, abort_on_stop=True)
+                if self.stop_event.is_set():
+                    return False, None
+                # 仮想パッドが実際にポート0(1P)へ入ったかを確認する（入らなければ物理パッドが1Pのままになるため失敗扱い）
+                virt_slot = self._virtual_xinput_slot
+                if virt_slot is not None:
+                    landed = virt_slot == 0
+                else:
+                    landed = get_xinput_state(0) is not None
+                _dbg(f"switch: virtual slot={virt_slot}, landed_on_1p={landed}")
+                if not landed:
+                    # 無効化済みの物理パッドは呼び出し側の復帰処理（swapped フラグ）で戻される
+                    return False, self._t("err_swap_slot")
                 # ゲーム側が新しい1Pコントローラーを認識するための待機
                 self._precise_wait(0.7)
                 return True, None
@@ -2342,8 +3215,10 @@ class GamepadMacroApp:
 
     def _recover_stuck_gamepad(self, extra_ids=None):
         """
-        再起動保留 (rc=50) やデバイス欠落状態から、ノード削除 (/remove-device) を使わずに安全に復帰を試みる。
-        親の XboxComposite / USB I/F を restart → scan-devices で再列挙し、無効デバイスを有効化する。
+        再起動保留 (rc=50) 等から、ノード削除 (/remove-device) を使わずに安全に復帰を試みる。
+        ※ Tier 3 (XboxComposite 本体親: PID_0B12 / PID_02D1 等) に restart-device をかけると
+           USB電源が切れずコントローラー側の GIP ハンドシェイクが途絶して XInput 子デバイスが消えるため、
+           Tier 1 (HID) と Tier 2 (&IG_ 子I/F) のみを対象にする。
         """
         def _scan():
             try:
@@ -2356,34 +3231,49 @@ class GamepadMacroApp:
             except OSError as e:
                 _dbg(f"pnputil /scan-devices error {e}")
 
-        controllers, adapters = find_physical_gamepad_devices()
-        for iid in sorted(set(controllers) | set(adapters), key=lambda x: (-_device_tier(x), x)):
-            if _device_tier(iid) >= 2:
-                ok, _ = restart_pnp_device(iid)
-                _dbg(f"restart-device {iid} -> ok={ok}")
+        controllers, _ = find_physical_gamepad_devices()
+        for tier in (1, 2):
+            for iid in sorted(controllers):
+                if _device_tier(iid) == tier:
+                    ok, _ = restart_pnp_device(iid)
+                    _dbg(f"restart-device (tier {tier}) {iid} -> ok={ok}")
         _scan()
         time.sleep(0.3)
         for iid in sorted(set(extra_ids or []) | set(find_disabled_gamepad_devices()), key=lambda x: (-_device_tier(x), x)):
             set_pnp_device_enabled(iid, enable=True)
-        return self._wait_xinput_slot0(want_connected=True, timeout=4.0, abort_on_stop=False)
+        return self._wait_xinput_slot0(want_connected=True, timeout=3.0, abort_on_stop=False)
+
+    def _atexit_restore(self):
+        """異常終了時の安全網。通常終了（_on_close）で復帰済みなら何もしない。"""
+        if not self._closed_normally:
+            self._restore_physical_1p()
 
     def _restore_physical_1p(self):
-        """仮想パッドを切断し、無効化していた物理パッドを親→子の順に再有効化して1Pに戻す。"""
+        """仮想パッドを切断し、無効化していた物理パッドを親→子の順に再有効化して1Pに戻す。
+        入れ替えを行っておらず仮想パッドも無い場合は、待機せずに即座に戻る。"""
         self._device_swap_event.set()
         try:
             with self._device_lock:
                 disabled_snapshot = list(self.disabled_device_ids)
+                # 記録がある時だけ pnputil 列挙を行う（記録も仮想パッドも無ければ列挙も待機も不要）
+                pending = disabled_snapshot or find_disabled_gamepad_devices()
+                if not pending and self.gamepad_out is None:
+                    _dbg("restore skipped: nothing disabled and no virtual pad")
+                    return
                 t0 = time.perf_counter()
                 _dbg(f"restore start: snapshot={disabled_snapshot}, virtual={self.gamepad_out is not None}")
 
-                # 1) まず仮想パッドを切断し、ポート0が空くまで待機する（空き次第すぐ進む）
+                # 1) 仮想パッドを切断する。物理パッドを無効化していた時だけ、ポート0が空くまで待つ
                 self._disconnect_virtual_gamepad()
-                freed = self._wait_xinput_slot0(want_connected=False, timeout=2.0, abort_on_stop=False)
-                _dbg(f"virtual removed, slot0 freed={freed} ({time.perf_counter() - t0:.2f}s)")
+                if disabled_snapshot:
+                    freed = self._wait_xinput_slot0(want_connected=False, timeout=2.0, abort_on_stop=False)
+                    _dbg(f"virtual removed, slot0 freed={freed} ({time.perf_counter() - t0:.2f}s)")
+                else:
+                    _dbg("virtual removed (no physical pad was disabled, slot wait skipped)")
 
                 # 2) 物理パッドを再有効化し、1P復帰を確認する
                 recovered = False
-                if disabled_snapshot or find_disabled_gamepad_devices():
+                if pending:
                     self._enable_and_wait_physical_1p(disabled_snapshot)
                     recovered = get_xinput_state(0) is not None
                     _dbg(f"enable done: slot0={recovered} ({time.perf_counter() - t0:.2f}s)")
@@ -2410,6 +3300,7 @@ class GamepadMacroApp:
             messagebox.showwarning(
                 self._t("warn_admin_title"),
                 self._t("warn_admin_restore"),
+                parent=self._dialog_parent(),
             )
             return
 
@@ -2426,6 +3317,7 @@ class GamepadMacroApp:
             messagebox.showinfo(
                 self._t("restore_done_title"),
                 self._t("restore_done_msg", count=restored) if restored > 0 else self._t("restore_none_msg"),
+                parent=self._dialog_parent(),
             )
 
         def _worker():
@@ -2438,10 +3330,22 @@ class GamepadMacroApp:
                 time.sleep(0.3)
                 with self._device_lock:
                     disabled_snapshot = list(self.disabled_device_ids)
-                    restored = self._enable_and_wait_physical_1p(disabled_snapshot)
+                    has_disabled = bool(disabled_snapshot or find_disabled_gamepad_devices())
+                    restored = self._enable_and_wait_physical_1p(disabled_snapshot) if has_disabled else 0
                     if get_xinput_state(0) is None:
-                        if self._recover_stuck_gamepad(disabled_snapshot):
-                            restored = max(restored, 1)
+                        # 2P以降に物理パッドが残っている場合は HID 層 (tier 1) だけ再起動して 1P へ詰める
+                        other_connected = any(get_xinput_raw_gamepad(s) is not None for s in (1, 2, 3))
+                        if other_connected:
+                            controllers, _ = find_physical_gamepad_devices()
+                            for iid in controllers:
+                                if _device_tier(iid) == 1:
+                                    ok, _ = restart_pnp_device(iid)
+                                    if ok:
+                                        restored += 1
+                            self._wait_xinput_slot0(want_connected=True, timeout=2.0, abort_on_stop=False)
+                        elif has_disabled:
+                            if self._recover_stuck_gamepad(disabled_snapshot):
+                                restored = max(restored, 1)
                     self.disabled_device_ids = []
                 if not auto_swap:
                     self._connect_virtual_gamepad()
@@ -2456,19 +3360,21 @@ class GamepadMacroApp:
     def start_playing(self):
         if self.is_recording or self.is_playing or self._is_restoring:
             return
+        dlg_parent = self._dialog_parent()
         if not HAS_VGAMEPAD:
-            messagebox.showerror(self._t("err_play_title"), self._t("err_no_vgamepad"))
+            messagebox.showerror(self._t("err_play_title"), self._t("err_no_vgamepad"), parent=dlg_parent)
             return
 
         auto_swap = self.auto_swap_var.get()
         if auto_swap and not self.is_admin_user:
-            messagebox.showwarning(self._t("warn_admin_title"), self._t("warn_admin_swap"))
+            messagebox.showwarning(self._t("warn_admin_title"), self._t("warn_admin_swap"), parent=dlg_parent)
             return
 
         if not auto_swap and not self._connect_virtual_gamepad():
             messagebox.showerror(
                 self._t("err_play_title"),
                 self.vgamepad_error or self._t("err_virtual_connect"),
+                parent=dlg_parent,
             )
             return
 
@@ -2476,12 +3382,30 @@ class GamepadMacroApp:
         try:
             commands = parse_macro_text(raw_text)
         except ValueError as e:
-            messagebox.showerror(self._t("err_syntax_title"), str(e))
+            messagebox.showerror(self._t("err_syntax_title"), str(e), parent=dlg_parent)
             return
 
         if not commands:
-            messagebox.showinfo(self._t("info_title"), self._t("info_no_cmd"))
+            messagebox.showinfo(self._t("info_title"), self._t("info_no_cmd"), parent=dlg_parent)
             return
+
+        unmapped = sorted(
+            {
+                arg
+                for _, cmd, arg in commands
+                if cmd in ("PRESS", "RELEASE")
+                and isinstance(arg, str)
+                and arg.startswith("BTN")
+                and arg[3:].isdigit()
+                and int(arg[3:]) > 12
+            }
+        )
+        if unmapped:
+            messagebox.showwarning(
+                self._t("warn_unmapped_title"),
+                self._t("warn_unmapped_msg", btns=", ".join(unmapped)),
+                parent=dlg_parent,
+            )
 
         loop = self.loop_var.get()
         loop_limit = 1
@@ -2492,11 +3416,11 @@ class GamepadMacroApp:
                 if loop_limit < 0:
                     raise ValueError
             except ValueError:
-                messagebox.showerror(self._t("err_input_title"), self._t("err_loop_count"))
+                messagebox.showerror(self._t("err_input_title"), self._t("err_loop_count"), parent=dlg_parent)
                 return
 
         jitter_sec = 0.0
-        if loop and self.jitter_var.get():
+        if self.jitter_var.get():
             raw_jitter = self.jitter_ms_var.get().strip()
             try:
                 jitter_ms = int(raw_jitter)
@@ -2504,17 +3428,27 @@ class GamepadMacroApp:
                     raise ValueError
                 jitter_sec = jitter_ms / 1000.0
             except ValueError:
-                messagebox.showerror(self._t("err_input_title"), self._t("err_jitter"))
-                return
+                if loop:
+                    messagebox.showerror(self._t("err_input_title"), self._t("err_jitter"), parent=dlg_parent)
+                    return
 
         raw_cd = self.countdown_var.get().strip() or "0"
         try:
             countdown_sec = float(raw_cd)
-            if countdown_sec < 0:
+            if countdown_sec < 0 or not math.isfinite(countdown_sec):
                 raise ValueError
         except ValueError:
-            messagebox.showerror(self._t("err_input_title"), self._t("err_countdown"))
+            messagebox.showerror(self._t("err_input_title"), self._t("err_countdown"), parent=dlg_parent)
             return
+
+        with self._loop_lock:
+            self._live_completed_loops = 0
+            if loop:
+                self._live_loop_enabled = True
+                self._live_loop_remaining = loop_limit
+            else:
+                self._live_loop_enabled = False
+                self._live_loop_remaining = 1
 
         self.is_playing = True
         self.is_paused = False
@@ -2599,6 +3533,10 @@ class GamepadMacroApp:
         """実行中の行をハイライトし、自動スクロールする（UIスレッドから実行）。"""
         if not self.is_playing:
             return
+        with self._loop_lock:
+            is_loop = self._live_loop_enabled
+            cur_rem = self._live_loop_remaining
+            loop_limit = (self._live_completed_loops + cur_rem) if (is_loop and cur_rem > 0) else 0
         self._play_progress = (line_num, loop_count, is_loop, loop_limit)
         self.text_area.tag_remove("current_line", "1.0", tk.END)
         start_idx = f"{line_num}.0"
@@ -2637,12 +3575,16 @@ class GamepadMacroApp:
     def _clear_highlight(self):
         self.text_area.tag_remove("current_line", "1.0", tk.END)
 
-    def _update_remaining_loop_count(self, remaining):
-        """ループ1周完了ごとに残り回数をカウントダウンし、0になったらループ設定も解除する。"""
-        self.loop_count_var.set(str(remaining))
-        if remaining <= 0:
+    def _sync_loop_vars_from_live(self):
+        """ワーカースレッド側の1周完了結果を UI の回数変数・チェック状態へ安全に反映する。"""
+        with self._loop_lock:
+            live_en = self._live_loop_enabled
+            live_rem = self._live_loop_remaining
+        self._set_loop_count_var_silent(live_rem)
+        if not live_en and self.loop_var.get():
             self.loop_var.set(False)
-            self._on_toggle_loop()
+            self._on_toggle_loop(from_ui=False)
+        self._update_mini_loop_label()
 
     def _play_worker(self, commands, loop, loop_limit=0, auto_swap=False, jitter_sec=0.0, countdown_sec=0.0):
         loop_count = 0
@@ -2678,7 +3620,11 @@ class GamepadMacroApp:
                 if not ok:
                     self.stop_event.set()
                     if err:
-                        self._post_ui(messagebox.showerror, self._t("err_swap_title"), err)
+                        self._post_ui(
+                            lambda e=err: messagebox.showerror(
+                                self._t("err_swap_title"), e, parent=self._dialog_parent()
+                            )
+                        )
                     return
             self._apply_virtual_state(held_buttons, lt_val, rt_val, lstick, rstick)
             if not self.stop_event.is_set():
@@ -2696,26 +3642,30 @@ class GamepadMacroApp:
         try:
             # 開始前カウントダウン
             if countdown_sec > 0:
-                rem = float(countdown_sec)
-                last = time.perf_counter()
-                while rem > 0 and not self.stop_event.is_set():
-                    if self.pause_event.is_set():
-                        while self.pause_event.is_set() and not self.stop_event.is_set():
-                            self.stop_event.wait(0.02)
-                        if self.stop_event.is_set():
-                            return
-                        last = time.perf_counter()
-                        continue
-                    now = time.perf_counter()
-                    rem -= now - last
-                    last = now
-                    if rem <= 0:
-                        break
-                    disp = int(rem) + 1 if rem >= 1.0 else round(rem, 1)
-                    self._set_status_async(self._t("countdown_status", sec=disp), "#e0a800", respect_pause=True)
-                    time.sleep(min(0.1, rem))
-                if self.stop_event.is_set():
-                    return
+                self._in_countdown = True
+                try:
+                    rem = float(countdown_sec)
+                    last = time.perf_counter()
+                    while rem > 0 and not self.stop_event.is_set():
+                        if self.pause_event.is_set():
+                            while self.pause_event.is_set() and not self.stop_event.is_set():
+                                self.stop_event.wait(0.02)
+                            if self.stop_event.is_set():
+                                return
+                            last = time.perf_counter()
+                            continue
+                        now = time.perf_counter()
+                        rem -= now - last
+                        last = now
+                        if rem <= 0:
+                            break
+                        disp = int(rem) + 1 if rem >= 1.0 else round(rem, 1)
+                        self._set_status_async(self._t("countdown_status", sec=disp), "#e0a800", respect_pause=True)
+                        time.sleep(min(0.1, rem))
+                    if self.stop_event.is_set():
+                        return
+                finally:
+                    self._in_countdown = False
 
             if auto_swap:
                 self._set_status_async(self._t("switching_virtual"), "#007bff")
@@ -2723,7 +3673,11 @@ class GamepadMacroApp:
                 ok, err = self._switch_to_virtual_1p()
                 if not ok:
                     if err:
-                        self._post_ui(messagebox.showerror, self._t("err_swap_title"), err)
+                        self._post_ui(
+                            lambda e=err: messagebox.showerror(
+                                self._t("err_swap_title"), e, parent=self._dialog_parent()
+                            )
+                        )
                     return
             else:
                 # 中継モード等で押されていたボタンを一旦リセットしてからマクロを開始する
@@ -2735,15 +3689,20 @@ class GamepadMacroApp:
                     _wait_if_paused()
                     if self.stop_event.is_set():
                         break
+                    with self._loop_lock:
+                        cur_loop = self._live_loop_enabled
+                        cur_rem = self._live_loop_remaining
+                        cur_limit = (self._live_completed_loops + cur_rem) if (cur_loop and cur_rem > 0) else 0
                     self._schedule_highlight(
                         line_num,
                         loop_count,
-                        loop,
-                        loop_limit,
+                        cur_loop,
+                        cur_limit,
                         idx == 0,
                     )
                     if cmd == "WAIT":
-                        wait_sec = arg + random.uniform(0.0, jitter_sec) if jitter_sec > 0.0 else arg
+                        use_jitter = cur_loop and jitter_sec > 0.0
+                        wait_sec = arg + random.uniform(0.0, jitter_sec) if use_jitter else arg
                         self._precise_wait(wait_sec, pauseable=True, on_pause=_on_pause, on_resume=_on_resume)
                     elif cmd == "PRESS":
                         target = DINPUT_TO_XBOX.get(arg, arg)
@@ -2792,15 +3751,32 @@ class GamepadMacroApp:
                             self.gamepad_out.right_joystick_float(x_value_float=x, y_value_float=y)
                             self.gamepad_out.update()
 
-                if not self.stop_event.is_set() and loop and loop_limit > 0:
-                    remaining = max(0, loop_limit - loop_count)
-                    self._post_ui(self._update_remaining_loop_count, remaining)
+                if self.stop_event.is_set():
+                    break
 
-                if not loop or (loop_limit > 0 and loop_count >= loop_limit):
+                should_break = False
+                need_ui_sync = False
+                with self._loop_lock:
+                    self._live_completed_loops = loop_count
+                    if not self._live_loop_enabled:
+                        self._live_loop_remaining = 0
+                        should_break = True
+                    elif self._live_loop_remaining > 0:
+                        self._live_loop_remaining = max(0, self._live_loop_remaining - 1)
+                        need_ui_sync = True
+                        if self._live_loop_remaining <= 0:
+                            self._live_loop_enabled = False
+                            should_break = True
+                    cur_loop_after = self._live_loop_enabled
+
+                if need_ui_sync:
+                    self._post_ui(self._sync_loop_vars_from_live)
+
+                if should_break:
                     break
 
                 # ループ折り返し時にもランダムな微小待機を入れて周回間隔をずらす
-                if not self.stop_event.is_set() and jitter_sec > 0.0:
+                if not self.stop_event.is_set() and cur_loop_after and jitter_sec > 0.0:
                     self._precise_wait(
                         random.uniform(0.0, jitter_sec),
                         pauseable=True,
@@ -2832,11 +3808,14 @@ class GamepadMacroApp:
         self.is_recording = False
         self.is_playing = False
         self.is_paused = False
+        self._in_countdown = False
         self._play_progress = None
         with self._highlight_lock:
             self._pending_highlight = None
         self.pause_event.clear()
         self._clear_highlight()
+        if not self.loop_count_var.get().strip().isdigit():
+            self._set_loop_count_var_silent(0)
         self._update_buttons_state(False)
         self._update_duration_label()
         self._update_window_title()
@@ -2848,15 +3827,20 @@ class GamepadMacroApp:
     def save_file(self):
         if not self.current_file:
             return self.save_file_as()
+        dlg_parent = self._dialog_parent()
         try:
             with open(self.current_file, "w", encoding="utf-8") as f:
                 f.write(self.text_area.get("1.0", "end-1c"))
             self._mark_saved()
             self.file_label.config(text=self._t("current_file", path=self.current_file))
-            messagebox.showinfo(self._t("save_done_title"), self._t("save_done_msg", path=self.current_file))
+            messagebox.showinfo(
+                self._t("save_done_title"),
+                self._t("save_done_msg", path=self.current_file),
+                parent=dlg_parent,
+            )
             return True
         except OSError as e:
-            messagebox.showerror(self._t("save_err_title"), str(e))
+            messagebox.showerror(self._t("save_err_title"), str(e), parent=dlg_parent)
             return False
 
     def save_file_as(self):
@@ -2865,6 +3849,7 @@ class GamepadMacroApp:
             defaultextension=".txt",
             filetypes=[(self._t("ft_txt"), "*.txt"), (self._t("ft_all"), "*.*")],
             initialfile=os.path.basename(self.current_file),
+            parent=self._dialog_parent(),
         )
         if path:
             self.current_file = path
@@ -2872,11 +3857,15 @@ class GamepadMacroApp:
         return False
 
     def load_file(self):
+        if self.is_recording or self.is_playing:
+            return
         if not self._confirm_save_if_dirty():
             return
+        dlg_parent = self._dialog_parent()
         path = filedialog.askopenfilename(
             title=self._t("dlg_open_title"),
             filetypes=[(self._t("ft_txt"), "*.txt"), (self._t("ft_all"), "*.*")],
+            parent=dlg_parent,
         )
         if path:
             try:
@@ -2889,20 +3878,23 @@ class GamepadMacroApp:
                 self._mark_saved()
                 self._update_duration_label()
             except OSError as e:
-                messagebox.showerror(self._t("load_err_title"), str(e))
+                messagebox.showerror(self._t("load_err_title"), str(e), parent=dlg_parent)
 
     def open_in_notepad(self):
-        # まず現在の内容をファイルに保存してからメモ帳で開く
-        if not os.path.exists(self.current_file):
-            with open(self.current_file, "w", encoding="utf-8") as f:
-                f.write(self.text_area.get("1.0", "end-1c"))
-            self._mark_saved()
-        else:
-            if messagebox.askyesno(self._t("notepad_title"), self._t("notepad_msg")):
+        dlg_parent = self._dialog_parent()
+        try:
+            if not os.path.exists(self.current_file):
                 with open(self.current_file, "w", encoding="utf-8") as f:
                     f.write(self.text_area.get("1.0", "end-1c"))
                 self._mark_saved()
-        subprocess.Popen(["notepad.exe", self.current_file])
+            else:
+                if messagebox.askyesno(self._t("notepad_title"), self._t("notepad_msg"), parent=dlg_parent):
+                    with open(self.current_file, "w", encoding="utf-8") as f:
+                        f.write(self.text_area.get("1.0", "end-1c"))
+                    self._mark_saved()
+            subprocess.Popen(["notepad.exe", self.current_file])
+        except OSError as e:
+            messagebox.showerror(self._t("save_err_title"), str(e), parent=dlg_parent)
 
     def _on_toggle_keep_awake(self):
         self._keep_awake_flag = bool(self.keep_awake_var.get())
@@ -3015,6 +4007,14 @@ class GamepadMacroApp:
             return
         self._save_window_state()
         self._closing_event.set()
+        for aid in (self._drain_after_id, self._poll_after_id):
+            if aid is not None:
+                try:
+                    self.root.after_cancel(aid)
+                except Exception:
+                    pass
+        self._drain_after_id = None
+        self._poll_after_id = None
         self.stop_event.set()
         self.pause_event.clear()
         worker = self._active_worker
@@ -3023,6 +4023,13 @@ class GamepadMacroApp:
         set_system_keep_awake(False)
         self._restore_physical_1p()
         self._disconnect_virtual_gamepad()
+        self._closed_normally = True
+        if self.mini_win is not None:
+            try:
+                self.mini_win.destroy()
+            except Exception:
+                pass
+            self.mini_win = None
         self.root.destroy()
 
 
